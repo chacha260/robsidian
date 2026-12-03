@@ -156,6 +156,19 @@ impl SettingsView {
                         ui.add(Slider::new(&mut cfg.autosave_secs, 0.3..=10.0).suffix(" 秒"));
                     });
 
+                    section(ui, "git");
+                    ui.weak("vault が git のリポジトリの中にあるときに使います。0 なら自動ではしません");
+                    ui.horizontal(|ui| {
+                        ui.label("自動でコミットする間隔");
+                        ui.add(Slider::new(&mut cfg.git_auto_commit_mins, 0..=120).suffix(" 分"))
+                            .on_hover_text("変更があるときだけ、「自動スナップショット 日時」としてコミットします");
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("リモートを確認する間隔");
+                        ui.add(Slider::new(&mut cfg.git_auto_fetch_mins, 0..=120).suffix(" 分"))
+                            .on_hover_text("git fetch でリモートの情報を取ってきて、ステータスバーの ↑↓ の件数を新しくします（取り込みはしません）");
+                    });
+
                     section(ui, "プレビュー");
                     ui.horizontal(|ui| {
                         ui.label("Mermaid図のコマンド");

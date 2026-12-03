@@ -164,6 +164,29 @@ pub fn pull(root: &Path) -> Result<String> {
     Ok(format!("{n}件のコミットを取り込みました"))
 }
 
+/// リモートの情報を取ってくる（`git fetch`）。作業ツリーは変えない。追跡先が無ければ何もしない。
+/// 取ってきた後のリモートとの差を返す
+pub fn fetch(root: &Path) -> Result<Option<Upstream>> {
+    if upstream(root)?.is_none() {
+        return Ok(None);
+    }
+    let out = git(root)
+        .args(["fetch", "--quiet"])
+        // 認証を聞いてこないようにする（自動で動くので、聞かれても答えられない）
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .output()
+        .context("git を実行できません")?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr);
+        let line = err
+            .lines()
+            .find(|l| !l.trim().is_empty())
+            .unwrap_or("git fetch が失敗しました");
+        bail!("{}", line.trim());
+    }
+    upstream(root)
+}
+
 /// こちらのコミットをリモートへ送る（`git push`）。
 pub fn push(root: &Path) -> Result<String> {
     let Some(up) = upstream(root)? else {
@@ -327,9 +350,10 @@ mod tests {
             d
         };
         let a = clone("a");
-        // 追跡先が無いうちは pull / push できない
+        // 追跡先が無いうちは pull / push できない（fetch は何もしない）
         assert!(upstream(&a).unwrap().is_none());
         assert!(pull(&a).is_err());
+        assert!(fetch(&a).unwrap().is_none());
         fs::write(a.join("n.md"), "1\n2\n3\n").unwrap();
         snapshot(&a, "first").unwrap();
         sh(&a, &["push", "-q", "-u", "origin", "main"]);
@@ -343,6 +367,12 @@ mod tests {
         assert_eq!(upstream(&b).unwrap().unwrap().ahead, 1);
         assert_eq!(push(&b).unwrap(), "1件のコミットを送りました");
         assert_eq!(push(&b).unwrap(), "送るコミットはありません");
+
+        // fetch はリモートの情報だけを取ってくる（作業ツリーは変えない）
+        assert_eq!(upstream(&a).unwrap().unwrap().behind, 0);
+        let up = fetch(&a).unwrap().unwrap();
+        assert_eq!(up.behind, 1);
+        assert_eq!(fs::read_to_string(a.join("n.md")).unwrap(), "1\n2\n3\n");
 
         // 手元に未コミットの変更があっても取り込める（別の行なので競合しない）
         fs::write(a.join("n.md"), "0\n1\n2\n3\n").unwrap();

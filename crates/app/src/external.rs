@@ -260,13 +260,18 @@ pub struct GitState {
     stale: bool,
     last: Option<Instant>,
     counting: Option<mpsc::Receiver<anyhow::Result<Counts>>>,
-    /// 実行中の操作: (ステータスバーに出す名前, 結果)
-    busy: Option<(&'static str, mpsc::Receiver<anyhow::Result<String>>)>,
+    /// 実行中の操作: (ステータスバーに出す名前, 自動で始めたか, 結果)
+    busy: Option<(&'static str, bool, mpsc::Receiver<anyhow::Result<String>>)>,
+    /// 自動でコミット・fetch した時刻（vault を開いた時刻から数える）
+    auto_commit_at: Option<Instant>,
+    auto_fetch_at: Option<Instant>,
 }
 
 pub enum GitEvent {
     Done(String),
     Failed(String),
+    /// 自動のコミット・fetch が済んだ（知らせない）
+    Quiet,
 }
 
 impl GitState {
@@ -284,7 +289,7 @@ impl GitState {
 
     /// 実行中の操作の名前（「コミット中」など）
     pub fn busy(&self) -> Option<&'static str> {
-        self.busy.as_ref().map(|(label, _)| *label)
+        self.busy.as_ref().map(|(label, _, _)| *label)
     }
 
     /// 数え直しの開始と、終わった処理の受け取り。
@@ -309,7 +314,8 @@ impl GitState {
             }
         }
         let mut event = None;
-        if let Some((_, rx)) = &self.busy {
+        if let Some((_, auto, rx)) = &self.busy {
+            let auto = *auto;
             let done = match rx.try_recv() {
                 Ok(r) => Some(r),
                 Err(mpsc::TryRecvError::Disconnected) => {
@@ -321,7 +327,9 @@ impl GitState {
                 self.busy = None;
                 self.stale = true;
                 self.last = None;
+                // 自動で始めたものは、失敗したときだけ知らせる
                 event = Some(match r {
+                    Ok(_) if auto => GitEvent::Quiet,
                     Ok(msg) => GitEvent::Done(msg),
                     Err(e) => GitEvent::Failed(format!("{e:#}")),
                 });
@@ -348,17 +356,79 @@ impl GitState {
     fn start(
         &mut self,
         label: &'static str,
+        auto: bool,
         root: &Path,
         ctx: &egui::Context,
         f: impl FnOnce(PathBuf) -> anyhow::Result<String> + Send + 'static,
     ) {
         if self.busy.is_none() {
-            self.busy = Some((label, spawn(root, ctx, f)));
+            self.busy = Some((label, auto, spawn(root, ctx, f)));
         }
     }
 
+    /// 自動のコミットと fetch の時刻か。時刻なら、その操作を始める（呼ぶ側で保存を済ませておく）。
+    /// コミットは変更があるときだけ。始めたら、その種類（"commit" / "fetch"）を返す
+    pub fn auto(
+        &mut self,
+        root: &Path,
+        commit_mins: u32,
+        fetch_mins: u32,
+        ctx: &egui::Context,
+    ) -> Option<&'static str> {
+        if !self.repo || self.busy.is_some() {
+            return None;
+        }
+        let now = Instant::now();
+        let due = |at: &mut Option<Instant>, mins: u32| {
+            if mins == 0 {
+                *at = None;
+                return false;
+            }
+            let start = *at.get_or_insert(now);
+            now.duration_since(start) >= Duration::from_secs(u64::from(mins) * 60)
+        };
+        if due(&mut self.auto_commit_at, commit_mins) && self.changes.is_some_and(|n| n > 0) {
+            self.auto_commit_at = Some(now);
+            let message = format!(
+                "自動スナップショット {}",
+                chrono::Local::now().format("%Y-%m-%d %H:%M")
+            );
+            self.start("自動コミット中…", true, root, ctx, move |root| {
+                Ok(match git::snapshot(&root, &message)? {
+                    Some(hash) => format!("コミットしました: {hash}"),
+                    None => String::new(),
+                })
+            });
+            return Some("commit");
+        }
+        if due(&mut self.auto_fetch_at, fetch_mins) {
+            self.auto_fetch_at = Some(now);
+            self.start("リモートを確認中…", true, root, ctx, |root| {
+                git::fetch(&root).map(|_| String::new())
+            });
+            return Some("fetch");
+        }
+        // 次の時刻に起こしてもらう
+        let next = [
+            (self.auto_commit_at, commit_mins),
+            (self.auto_fetch_at, fetch_mins),
+        ]
+        .into_iter()
+        .filter_map(|(at, mins)| {
+            let at = at?;
+            (mins > 0).then(|| {
+                Duration::from_secs(u64::from(mins) * 60).saturating_sub(now.duration_since(at))
+            })
+        })
+        .min();
+        if let Some(wait) = next {
+            ctx.request_repaint_after(wait.max(Duration::from_secs(1)));
+        }
+        None
+    }
+
     pub fn commit(&mut self, root: &Path, message: String, ctx: &egui::Context) {
-        self.start("コミット中…", root, ctx, move |root| {
+        self.start("コミット中…", false, root, ctx, move |root| {
             Ok(match git::snapshot(&root, &message)? {
                 Some(hash) => format!("コミットしました: {hash}"),
                 None => "コミットする変更はありません".into(),
@@ -367,11 +437,13 @@ impl GitState {
     }
 
     pub fn pull(&mut self, root: &Path, ctx: &egui::Context) {
-        self.start("取り込み中…", root, ctx, |root| git::pull(&root));
+        self.start("取り込み中…", false, root, ctx, |root| {
+            git::pull(&root)
+        });
     }
 
     pub fn push(&mut self, root: &Path, ctx: &egui::Context) {
-        self.start("送信中…", root, ctx, |root| git::push(&root));
+        self.start("送信中…", false, root, ctx, |root| git::push(&root));
     }
 }
 

@@ -1821,7 +1821,18 @@ impl App {
         match self.git.poll(&root, ctx) {
             Some(GitEvent::Done(msg)) => self.toast(msg),
             Some(GitEvent::Failed(e)) => self.toast(format!("git: {e}")),
-            None => {}
+            Some(GitEvent::Quiet) | None => {}
+        }
+        // 自動のコミット・fetch（コミットの前に、編集中の内容を保存する）
+        let (commit, fetch) = (self.cfg.git_auto_commit_mins, self.cfg.git_auto_fetch_mins);
+        if (commit > 0 || fetch > 0) && self.git.repo {
+            let typing = self.tabs.iter().any(|t| t.typing());
+            if !typing {
+                if commit > 0 && self.tabs.iter().any(|t| t.dirty) && self.git.busy().is_none() {
+                    self.save_all();
+                }
+                self.git.auto(&root, commit, fetch, ctx);
+            }
         }
     }
 

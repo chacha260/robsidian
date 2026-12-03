@@ -63,6 +63,10 @@ pub struct Config {
     pub auto_pair: bool,
     /// 入力が止まってから自動保存するまでの秒数
     pub autosave_secs: f32,
+    /// git: 変更があれば、この間隔（分）で自動でコミットする（0 なら自動ではしない）
+    pub git_auto_commit_mins: u32,
+    /// git: この間隔（分）でリモートの情報を取ってくる（fetch。0 なら自動ではしない）
+    pub git_auto_fetch_mins: u32,
     /// ローカル履歴に残す件数（0で残さない）と日数
     pub history_versions: usize,
     pub history_days: u64,
@@ -321,6 +325,8 @@ impl Default for Config {
             smart_lists: true,
             auto_pair: true,
             autosave_secs: 1.2,
+            git_auto_commit_mins: 0,
+            git_auto_fetch_mins: 0,
             history_versions: 50,
             history_days: 30,
             vim: false,
