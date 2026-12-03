@@ -151,6 +151,8 @@ pub struct Job {
     pub input: String,
     pub output: Output,
     rx: mpsc::Receiver<anyhow::Result<Finished>>,
+    /// true にすると止める（ステータスバーの「実行中」を押したとき）
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Job {
@@ -158,8 +160,12 @@ impl Job {
         let (tx, rx) = mpsc::channel();
         let ctx = ctx.clone();
         let (cmd, env, stdin) = (req.cmd.clone(), req.env, req.input.clone());
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = cancel.clone();
         std::thread::spawn(move || {
-            let _ = tx.send(usercmd::execute(&cmd, &root, &env, &stdin));
+            let _ = tx.send(usercmd::execute_cancellable(
+                &cmd, &root, &env, &stdin, &flag,
+            ));
             ctx.request_repaint();
         });
         Self {
@@ -170,7 +176,14 @@ impl Job {
             input: req.input,
             output: req.cmd.output,
             rx,
+            cancel,
         }
+    }
+
+    /// 止める（結果は poll に「止めました」として届く）
+    pub fn stop(&self) {
+        self.cancel
+            .store(true, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// 終わっていれば結果を返す。

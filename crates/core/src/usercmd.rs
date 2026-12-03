@@ -7,6 +7,7 @@
 //! input = "selection"   # none / selection / note
 //! output = "replace"    # none / replace / insert / notice
 //! key = "ctrl+alt+t"
+//! timeout = 60          # 秒。これを過ぎても終わらなければ止める（省くと60、0なら止めない）
 //! ```
 //!
 //! コマンドはvaultのフォルダで `sh -c`（Windowsは `cmd /C`）として実行し、入力は標準入力に渡す。
@@ -14,9 +15,14 @@
 
 use anyhow::{bail, Context, Result};
 use serde::Deserialize;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+/// `timeout` を書かなかったときの上限（秒）
+pub const DEFAULT_TIMEOUT: u64 = 60;
 
 /// 標準入力に渡すもの
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
@@ -57,6 +63,19 @@ pub struct UserCommand {
     /// 例: `ctrl+alt+t`
     #[serde(default)]
     pub key: Option<String>,
+    /// 実行時間の上限（秒）。省くと `DEFAULT_TIMEOUT`、0 なら止めない
+    #[serde(default)]
+    pub timeout: Option<u64>,
+}
+
+impl UserCommand {
+    /// 実行時間の上限。無ければ None
+    pub fn limit(&self) -> Option<Duration> {
+        match self.timeout.unwrap_or(DEFAULT_TIMEOUT) {
+            0 => None,
+            s => Some(Duration::from_secs(s)),
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -131,12 +150,49 @@ pub(crate) fn shell(run: &str) -> Command {
     } else {
         let mut c = Command::new("sh");
         c.arg("-c").arg(run);
+        // 止めるときに子のプロセスごと止められるよう、自分のプロセスグループで動かす
+        #[cfg(unix)]
+        std::os::unix::process::CommandExt::process_group(&mut c, 0);
         c
     }
 }
 
-/// コマンドを実行して終わるまで待つ（呼び出し側で別スレッドに載せる）。
+/// シェルと、そこから起動したプロセスをまとめて止める（`sh -c "a; b"` の a が残らないように）
+pub(crate) fn kill_tree(child: &mut std::process::Child) {
+    #[cfg(unix)]
+    {
+        if let Ok(pid) = i32::try_from(child.id()) {
+            // SAFETY: シグナルを送るだけ。`shell` でこのプロセスをグループの頭にしている
+            unsafe {
+                libc::kill(-pid, libc::SIGKILL);
+            }
+        }
+    }
+    #[cfg(windows)]
+    {
+        let _ = Command::new("taskkill")
+            .args(["/T", "/F", "/PID", &child.id().to_string()])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// コマンドを実行して終わるまで待つ（呼び出し側で別スレッドに載せる）。上限（`timeout`）を過ぎたら止める
 pub fn execute(cmd: &UserCommand, root: &Path, env: &Env, input: &str) -> Result<Finished> {
+    execute_cancellable(cmd, root, env, input, &AtomicBool::new(false))
+}
+
+/// `execute` と同じ。`cancel` が true になったら、そこで止める（画面の「止める」）
+pub fn execute_cancellable(
+    cmd: &UserCommand,
+    root: &Path,
+    env: &Env,
+    input: &str,
+    cancel: &AtomicBool,
+) -> Result<Finished> {
     let mut c = shell(&cmd.run);
     c.current_dir(root)
         .env("ROB_VAULT", root)
@@ -159,14 +215,45 @@ pub fn execute(cmd: &UserCommand, root: &Path, env: &Env, input: &str) -> Result
             let _ = stdin.write_all(input.as_bytes());
         })
     });
-    let out = child.wait_with_output()?;
+    // 出力は別スレッドで読みながら、終わるのを待つ（上限と「止める」を見るため）
+    fn reader(pipe: Option<impl Read + Send + 'static>) -> std::thread::JoinHandle<String> {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(mut p) = pipe {
+                let _ = p.read_to_end(&mut buf);
+            }
+            String::from_utf8_lossy(&buf).into_owned()
+        })
+    }
+    let out = reader(child.stdout.take());
+    let err = reader(child.stderr.take());
+    let started = Instant::now();
+    let limit = cmd.limit();
+    let status = loop {
+        if let Some(s) = child.try_wait()? {
+            break s;
+        }
+        let over = limit.is_some_and(|l| started.elapsed() > l);
+        if over || cancel.load(Ordering::Relaxed) {
+            kill_tree(&mut child);
+            if over {
+                bail!(
+                    "「{}」が{}秒で終わらなかったので止めました（commands.toml の timeout で変えられます）",
+                    cmd.name,
+                    limit.map_or(0, |l| l.as_secs())
+                );
+            }
+            bail!("「{}」を止めました", cmd.name);
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
     if let Some(w) = writer {
         let _ = w.join();
     }
     Ok(Finished {
-        success: out.status.success(),
-        stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
-        stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+        success: status.success(),
+        stdout: out.join().unwrap_or_default(),
+        stderr: err.join().unwrap_or_default(),
     })
 }
 
@@ -234,6 +321,7 @@ run = "date"
             input: Input::Selection,
             output: Output::Replace,
             key: None,
+            timeout: None,
         };
         let env = Env {
             note: Some("a/b.md".into()),
@@ -250,5 +338,46 @@ run = "date"
         let done = execute(&fail, dir.path(), &Env::default(), "").unwrap();
         assert!(!done.success);
         assert_eq!(done.error_line(), "oops");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stops_at_the_limit_or_when_cancelled() {
+        let dir = tempfile::tempdir().unwrap();
+        let slow = UserCommand {
+            name: "遅い".into(),
+            // シェルの子のプロセス（sleep）も止まること
+            run: "sleep 30; echo done".into(),
+            input: Input::None,
+            output: Output::None,
+            key: None,
+            timeout: Some(1),
+        };
+        let started = Instant::now();
+        let e = execute(&slow, dir.path(), &Env::default(), "").unwrap_err();
+        assert!(format!("{e:#}").contains("1秒で終わらなかった"), "{e:#}");
+        assert!(started.elapsed() < Duration::from_secs(10));
+
+        // 止める
+        let cancel = std::sync::Arc::new(AtomicBool::new(false));
+        let flag = cancel.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            flag.store(true, Ordering::Relaxed);
+        });
+        let forever = UserCommand {
+            timeout: Some(0),
+            ..slow
+        };
+        assert_eq!(forever.limit(), None);
+        let e =
+            execute_cancellable(&forever, dir.path(), &Env::default(), "", &cancel).unwrap_err();
+        assert!(format!("{e:#}").contains("止めました"));
+        // 書かなければ60秒
+        let text = "[[command]]\nname = \"a\"\nrun = \"b\"\n";
+        assert_eq!(
+            parse(text).unwrap()[0].limit(),
+            Some(Duration::from_secs(60))
+        );
     }
 }

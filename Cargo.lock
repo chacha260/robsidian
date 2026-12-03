@@ -2841,6 +2841,7 @@ version = "0.2.18"
 dependencies = [
  "anyhow",
  "chrono",
+ "libc",
  "nucleo-matcher",
  "rayon",
  "regex",

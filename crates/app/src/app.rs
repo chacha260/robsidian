@@ -2298,6 +2298,10 @@ impl App {
         let name = &job.name;
         let done = match result {
             Ok(done) => done,
+            // 止めた・上限で止まったときは、その知らせ（コマンドの名前を含む）だけを出す
+            Err(e) if format!("{e:#}").starts_with(&format!("「{name}」")) => {
+                return self.toast(format!("{e:#}"))
+            }
             Err(e) => return self.toast(format!("「{name}」を実行できません: {e:#}")),
         };
         if !done.success {
@@ -3757,7 +3761,14 @@ impl App {
                 }
             }
             for job in &self.jobs {
-                ui.weak(format!("「{}」を実行中…", job.name));
+                let label = RichText::new(format!("「{}」を実行中…", job.name)).weak();
+                if ui
+                    .add(egui::Button::new(label).frame(false))
+                    .on_hover_text("クリックで止める（commands.toml の timeout の秒数を過ぎても止まる）")
+                    .clicked()
+                {
+                    job.stop();
+                }
             }
             for name in self.plugins.running() {
                 ui.weak(format!("プラグイン「{name}」を実行中…"));

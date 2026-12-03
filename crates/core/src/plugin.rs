@@ -526,8 +526,7 @@ pub fn execute(plugin: &Plugin, req: &Request) -> Result<Response> {
             break s;
         }
         if started.elapsed() > TIMEOUT {
-            let _ = child.kill();
-            let _ = child.wait();
+            crate::usercmd::kill_tree(&mut child);
             bail!(
                 "プラグイン「{}」が{}秒で終わらなかったので止めました",
                 plugin.manifest.name,
