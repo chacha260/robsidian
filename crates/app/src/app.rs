@@ -90,6 +90,12 @@ const CTRL: Modifiers = Modifiers::COMMAND;
 /// 同じノートを開いている間、関連ノートを計算し直すまでの間隔
 const RELATED_REFRESH: Duration = Duration::from_secs(5);
 const CTRL_SHIFT: Modifiers = Modifiers::COMMAND.plus(Modifiers::SHIFT);
+/// 戻る / 進むの修飾キー。macOS では Option+← が単語の移動なので、Obsidian と同じ Cmd+Option にする
+const NAV: Modifiers = if cfg!(target_os = "macos") {
+    Modifiers::COMMAND.plus(Modifiers::ALT)
+} else {
+    Modifiers::ALT
+};
 
 /// (コマンド, 表示名, ショートカット)。Shift付きを先に並べること（先に一致した方が勝つ）。
 impl Command {
@@ -227,16 +233,8 @@ const COMMANDS: &[CommandEntry] = &[
     ),
     (Command::Delete, "現在のノートをゴミ箱へ", None),
     (Command::History, "現在のノートの履歴（復元）", None),
-    (
-        Command::GoBack,
-        "戻る",
-        Some((Modifiers::ALT, Key::ArrowLeft)),
-    ),
-    (
-        Command::GoForward,
-        "進む",
-        Some((Modifiers::ALT, Key::ArrowRight)),
-    ),
+    (Command::GoBack, "戻る", Some((NAV, Key::ArrowLeft))),
+    (Command::GoForward, "進む", Some((NAV, Key::ArrowRight))),
     (Command::ToggleBookmark, "ブックマークに追加 / 解除", None),
     (Command::InsertTemplate, "テンプレートを挿入", None),
     (Command::NewFromTemplate, "テンプレートから新規ノート", None),
