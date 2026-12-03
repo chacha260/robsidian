@@ -275,7 +275,7 @@ on = "save"
 - 実行は別スレッドで行い、30秒で打ち切ります。頼んだあとにノートを編集していたら、置き換えは反映しません
 - プラグインが書き換えた内容を保存したときは、保存のイベントをもう一度は呼びません（無限に続かないように）
 - 環境変数 `ROB_VAULT` `ROB_NOTE` `ROB_PLUGIN_DIR` も渡します
-- 画面なしで試すには `rob plugin list` と `rob plugin run <id> <command|codeblock|panel|event> <名前> [--note ノート] [--text 中身]`
+- 画面なしで試すには `rob plugin list` と `rob plugin run <id> <command|codeblock|panel|event|completion> <名前> [--note ノート] [--text 中身]`
 - 設計は [docs/ROADMAP.md](docs/ROADMAP.md) のフェーズE
 
 #### 常駐するプラグイン（`mode = "server"`）
@@ -294,6 +294,20 @@ on = "save"
 通知（返事なし）は `ui/notice` `{text}` と `panel/refresh` `{id?}`（パネルを作り直させる）です。
 プラグインは、標準入力が閉じたら終わるようにしてください（アプリを終了したときに残らないように）。
 Python なら [`examples/plugins/weekly/robsidian.py`](examples/plugins/weekly/robsidian.py) を写すと、関数を1つ書くだけで作れます。
+
+**入力のたびの補完**（常駐するプラグインと WASM のプラグインだけ。呼ぶたびに起動するプラグインには書けません）:
+
+```toml
+[[completion]]
+id = "snippet"
+trigger = ";"        # 行頭か空白の後に打ったこの文字（英数字以外の1文字）の後の語を補う
+min_chars = 0        # trigger の後に何文字打ったら聞くか（省くと1）
+```
+
+入力のたびに `{"kind": "completion", "id": "snippet", "prefix": "打った語", "note": {"path": …, "line": …}}` を送ります。
+返事の `{"items": [{"label": "today", "insert": "2026-12-03", "detail": "今日の日付"}]}` を候補として出し、
+選ぶと `trigger` と打った語を `insert`（省くと `label`）に置き換えます。返事が来るまでに入力が進んでいたら、その返事は使いません。
+例は [`examples/plugins/snippets/`](examples/plugins/snippets/)（`;today` で今日の日付など）。
 
 #### WASM のプラグイン（`mode = "wasm"`）
 

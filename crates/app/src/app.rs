@@ -310,6 +310,15 @@ enum Action {
     Activate(usize),
     /// タブ（パス）を、そのペインの、そのタブの前（無ければ最後）に移す
     MoveTab(String, usize, Option<String>),
+    /// プラグインに補完の候補を聞く（プラグイン, 補完の id, ノート, trigger の位置, 入力した語, 行）
+    PluginComplete {
+        plugin: String,
+        id: String,
+        path: String,
+        start: usize,
+        prefix: String,
+        line: usize,
+    },
     ClosePane(usize),
     Close(usize),
     Search(String),
@@ -540,12 +549,20 @@ struct FindBar {
 }
 
 struct Completion {
-    /// `[[` の直後のバイト位置
+    /// `[[` の直後のバイト位置（プラグインの補完では `trigger` の文字の位置）
     start: usize,
     query: String,
-    /// (挿入するリンク文字列, 表示用パス)
-    items: Vec<(String, String)>,
+    items: Vec<CompletionItem>,
     selected: usize,
+    /// プラグインの補完なら、そのプラグインの id（候補は返事が来てから入る）
+    plugin: Option<String>,
+}
+
+struct CompletionItem {
+    label: String,
+    insert: String,
+    /// 横に薄く見せる説明（リンクの補完ではノートのパス）
+    detail: String,
 }
 
 struct TreeDir {
@@ -1911,8 +1928,8 @@ impl App {
             self.answer_plugin(&id, call, ctx);
         }
         // 常駐するプラグインの返事は別スレッドから知らせが来ないので、待っているあいだは描き直して確かめる
-        if self.plugins.running().next().is_some() {
-            ctx.request_repaint_after(std::time::Duration::from_millis(50));
+        if self.plugins.waiting() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(30));
         }
         // イベント（保存・開いたとき）
         for (path, kind) in std::mem::take(&mut self.plugin_events) {
@@ -1988,6 +2005,35 @@ impl App {
             match &job.origin {
                 Origin::Block(_) => blocks_done = true,
                 Origin::Panel { .. } => {}
+                Origin::Completion {
+                    plugin,
+                    path,
+                    start,
+                    prefix,
+                } => {
+                    // 入力がまだ同じときだけ候補を出す（失敗は、入力のたびに知らせると煩いので出さない）
+                    let current = self.tabs.get(self.active).is_some_and(|t| t.path == *path);
+                    let Ok(res) = result else { continue };
+                    if let Some(c) = self.completion.as_mut().filter(|c| {
+                        current
+                            && c.plugin.as_ref() == Some(plugin)
+                            && c.start == *start
+                            && c.query == *prefix
+                    }) {
+                        c.items = res
+                            .items
+                            .into_iter()
+                            .take(50)
+                            .map(|i| CompletionItem {
+                                insert: i.insert.unwrap_or_else(|| i.label.clone()),
+                                label: i.label,
+                                detail: i.detail.unwrap_or_default(),
+                            })
+                            .collect();
+                        c.selected = 0;
+                        ctx.request_repaint();
+                    }
+                }
                 _ => self.finish_plugin(job, result, ctx),
             }
         }
@@ -3421,6 +3467,37 @@ impl App {
                 }
             }
             Action::ClosePane(id) => self.close_pane(id),
+            Action::PluginComplete {
+                plugin,
+                id,
+                path,
+                start,
+                prefix,
+                line,
+            } => {
+                use robsidian_core::plugin::{Kind, NoteInfo, Request};
+                let (Some(p), Some(root)) = (
+                    self.plugins.find(&plugin).cloned(),
+                    self.vault.as_ref().map(|v| v.root().to_path_buf()),
+                ) else {
+                    return;
+                };
+                let mut req = Request::new(Kind::Completion, &id, &root);
+                req.note = Some(NoteInfo {
+                    path: path.clone(),
+                    text: None,
+                    selection: None,
+                    line: Some(line),
+                });
+                req.prefix = Some(prefix.clone());
+                let origin = crate::plugins::Origin::Completion {
+                    plugin,
+                    path,
+                    start,
+                    prefix,
+                };
+                self.plugins.spawn(&p, req, origin, ctx);
+            }
             Action::Search(_) if !self.cfg.features.search => {
                 self.toast("検索は設定（コアプラグイン）でオフになっています");
             }
@@ -4518,6 +4595,7 @@ impl App {
             callout_folds,
             props_panel,
             player,
+            plugins,
             ..
         } = self;
         let (Some(tab), Some(vault)) = (tabs.get_mut(*active), vault.as_ref()) else {
@@ -5684,16 +5762,18 @@ impl App {
         let cursor = tab.cursor.min(tab.text.len());
         if accept {
             if let Some(c) = completion.take() {
-                if let Some((insert, _)) = c.items.get(c.selected) {
+                if let Some(item) = c.items.get(c.selected) {
                     let start = c.start.min(cursor);
-                    let close = if tab.text[cursor..].starts_with("]]") {
+                    let insert = &item.insert;
+                    // リンクの補完は `]]` で閉じる。プラグインの補完は `trigger` と入力した語を置き換える
+                    let close = if c.plugin.is_some() || tab.text[cursor..].starts_with("]]") {
                         ""
                     } else {
                         "]]"
                     };
                     tab.text
                         .replace_range(start..cursor, &format!("{insert}{close}"));
-                    let new_cursor = start + insert.len() + 2;
+                    let new_cursor = start + insert.len() + if c.plugin.is_some() { 0 } else { 2 };
                     let ccursor = CCursor::new(editor::char_of_byte(&tab.text, new_cursor));
                     let mut state = TextEdit::load_state(&ctx, id).unwrap_or_default();
                     state
@@ -5708,9 +5788,63 @@ impl App {
             }
             return;
         }
-        let start = (response.has_focus() && cursor_char.is_some())
+        let focused = response.has_focus() && cursor_char.is_some();
+        let start = focused
             .then(|| editor::completion_start(&tab.text, cursor))
             .flatten();
+        // リンクの補完でなければ、プラグインの補完（`trigger` の文字の後の語）
+        let plugin_start = (start.is_none() && focused)
+            .then(|| {
+                plugins.list.iter().find_map(|p| {
+                    if crate::plugins::usable(cfg, vault.root(), p) != crate::plugins::Usable::Yes {
+                        return None;
+                    }
+                    p.manifest.completion.iter().find_map(|c| {
+                        let t = c.trigger.chars().next()?;
+                        let at = editor::trigger_start(&tab.text, cursor, t)?;
+                        let prefix = &tab.text[at + t.len_utf8()..cursor];
+                        (prefix.chars().count() >= c.min_chars)
+                            .then(|| (p.id.clone(), c.id.clone(), at, prefix.to_string()))
+                    })
+                })
+            })
+            .flatten();
+        let plugin_at = plugin_start.as_ref().map(|p| p.2);
+        if let Some((plugin, cid, at, prefix)) = plugin_start {
+            if Some(at) == *completion_dismissed {
+                *completion = None;
+                return;
+            }
+            let same = completion.as_ref().is_some_and(|c| {
+                c.plugin.as_ref() == Some(&plugin) && c.start == at && c.query == prefix
+            });
+            if !same {
+                // 前の候補は、返事が来るまで残す（入力のたびにちらつかないように）
+                let items = completion
+                    .take()
+                    .filter(|c| c.plugin.as_ref() == Some(&plugin) && c.start == at)
+                    .map(|c| c.items)
+                    .unwrap_or_default();
+                let line = tab.text[..cursor].matches('\n').count() + 1;
+                actions.push(Action::PluginComplete {
+                    plugin: plugin.clone(),
+                    id: cid,
+                    path: tab.path.clone(),
+                    start: at,
+                    prefix: prefix.clone(),
+                    line,
+                });
+                *completion = Some(Completion {
+                    start: at,
+                    query: prefix,
+                    items,
+                    selected: 0,
+                    plugin: Some(plugin),
+                });
+            }
+        }
+        let from_plugin = start.is_none() && plugin_at.is_some();
+        let start = start.or(plugin_at);
         let Some(start) = start.filter(|s| Some(*s) != *completion_dismissed) else {
             if start.is_none() {
                 *completion_dismissed = None;
@@ -5719,9 +5853,10 @@ impl App {
             return;
         };
         let query = &tab.text[start..cursor];
-        if completion
-            .as_ref()
-            .is_none_or(|c| c.start != start || c.query != query)
+        if !from_plugin
+            && completion
+                .as_ref()
+                .is_none_or(|c| c.plugin.is_some() || c.start != start || c.query != query)
         {
             let items = match query.split_once('#') {
                 // `[[ノート#見出し` → そのノートの見出しを候補にする（`[[#見出し` は同じノート）
@@ -5743,7 +5878,12 @@ impl App {
                         .map(|h| {
                             let shown =
                                 format!("{}{}", "  ".repeat(usize::from(h.level) - 1), h.text);
-                            (format!("{note}#{}", h.text), shown)
+                            let insert = format!("{note}#{}", h.text);
+                            CompletionItem {
+                                label: insert.clone(),
+                                insert,
+                                detail: shown,
+                            }
                         })
                         .collect()
                 }
@@ -5755,7 +5895,12 @@ impl App {
                         let name = file_name(full);
                         // 同名ノートがあって名前だけでは別のノートに解決される場合はパスで書く
                         let unique = vault.resolve(name, &tab.path) == Some(path.as_str());
-                        (if unique { name } else { full }.to_string(), path.clone())
+                        let insert = if unique { name } else { full }.to_string();
+                        CompletionItem {
+                            label: insert.clone(),
+                            insert,
+                            detail: path.clone(),
+                        }
                     })
                     .collect(),
             };
@@ -5764,6 +5909,7 @@ impl App {
                 query: query.to_string(),
                 items,
                 selected: 0,
+                plugin: None,
             });
         }
         let Some(c) = completion.as_mut().filter(|c| !c.items.is_empty()) else {
@@ -5780,13 +5926,21 @@ impl App {
             .show(&ctx, |ui| {
                 egui::Frame::popup(ui.style()).show(ui, |ui| {
                     ui.set_min_width(260.0);
-                    for (i, (insert, path)) in c.items.iter().enumerate() {
-                        let row = ui
-                            .selectable_label(i == c.selected, insert)
-                            .on_hover_text(path);
-                        if row.clicked() {
-                            clicked = Some(i);
-                        }
+                    for (i, item) in c.items.iter().enumerate() {
+                        ui.horizontal(|ui| {
+                            let mut row = ui.selectable_label(i == c.selected, &item.label);
+                            if c.plugin.is_some() {
+                                // プラグインの候補は説明を横に出す
+                                if !item.detail.is_empty() {
+                                    ui.weak(&item.detail);
+                                }
+                            } else if !item.detail.is_empty() {
+                                row = row.on_hover_text(&item.detail);
+                            }
+                            if row.clicked() {
+                                clicked = Some(i);
+                            }
+                        });
                     }
                     ui.weak(RichText::new("↑↓ 選択  Enter 決定  Esc 閉じる").small());
                 });

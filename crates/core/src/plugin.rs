@@ -68,6 +68,36 @@ pub struct PanelDef {
     pub title: String,
 }
 
+/// 入力のたびの補完（常駐するプラグインだけ）。`trigger` の文字の後に入力している語を補う
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CompletionDef {
+    pub id: String,
+    /// 補完を始める文字（`:` `@` など、1文字）
+    pub trigger: String,
+    /// `trigger` の後に何文字入力したら聞くか（省くと1）
+    #[serde(default = "one")]
+    pub min_chars: usize,
+}
+
+fn one() -> usize {
+    1
+}
+
+/// 補完の候補
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CompletionItem {
+    /// 候補として見せる文字列
+    pub label: String,
+    /// 入れる文字列（`trigger` と入力した語を置き換える。省くと label）
+    #[serde(default)]
+    pub insert: Option<String>,
+    /// 候補の横に薄く見せる説明
+    #[serde(default)]
+    pub detail: Option<String>,
+}
+
 /// 起動のしかた
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -137,6 +167,8 @@ pub struct Manifest {
     pub event: Vec<EventDef>,
     #[serde(default)]
     pub panel: Vec<PanelDef>,
+    #[serde(default)]
+    pub completion: Vec<CompletionDef>,
 }
 
 /// 見つけたプラグイン
@@ -217,6 +249,24 @@ pub fn parse_manifest(text: &str) -> Result<Manifest> {
             bail!("コードブロックの lang「{}」が正しくありません", b.lang);
         }
     }
+    for c in &m.completion {
+        if !valid_id(&c.id) {
+            bail!("補完の id「{}」には英数字・-・_ だけが使えます", c.id);
+        }
+        let mut chars = c.trigger.chars();
+        match (chars.next(), chars.next()) {
+            (Some(t), None) if !t.is_alphanumeric() && !t.is_whitespace() => {}
+            _ => bail!(
+                "補完の trigger「{}」には、英数字と空白以外の1文字を書いてください",
+                c.trigger
+            ),
+        }
+        if m.mode == Mode::Once {
+            bail!(
+                "補完は、入力のたびに呼ぶので、常駐するプラグイン（mode = \"server\" か \"wasm\"）だけに書けます"
+            );
+        }
+    }
     Ok(m)
 }
 
@@ -294,6 +344,7 @@ pub enum Kind {
     Codeblock,
     Event,
     Panel,
+    Completion,
 }
 
 impl Kind {
@@ -303,6 +354,7 @@ impl Kind {
             "codeblock" => Kind::Codeblock,
             "event" => Kind::Event,
             "panel" => Kind::Panel,
+            "completion" => Kind::Completion,
             _ => return None,
         })
     }
@@ -329,6 +381,9 @@ pub struct Request {
     pub note: Option<NoteInfo>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub code: Option<String>,
+    /// 補完のとき、`trigger` の後に入力している語
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prefix: Option<String>,
 }
 
 impl Request {
@@ -340,6 +395,7 @@ impl Request {
             vault: vault.display().to_string(),
             note: None,
             code: None,
+            prefix: None,
         }
     }
 }
@@ -379,10 +435,13 @@ pub struct Response {
     pub markdown: Option<String>,
     #[serde(default)]
     pub actions: Vec<Action>,
+    /// 補完の候補
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub items: Vec<CompletionItem>,
 }
 
 /// 標準出力をレスポンスにする。JSON でなければ、出力そのものを notice（コマンド・イベント）か
-/// markdown（コードブロック・パネル）として扱う
+/// markdown（コードブロック・パネル）として扱う。補完では、1行を1つの候補とする
 pub fn parse_response(kind: Kind, stdout: &str) -> Result<Response> {
     let t = stdout.trim();
     if t.starts_with('{') {
@@ -391,14 +450,27 @@ pub fn parse_response(kind: Kind, stdout: &str) -> Result<Response> {
     Ok(match kind {
         Kind::Codeblock | Kind::Panel => Response {
             markdown: Some(stdout.to_string()),
-            actions: Vec::new(),
+            ..Default::default()
         },
         Kind::Command | Kind::Event if t.is_empty() => Response::default(),
         Kind::Command | Kind::Event => Response {
-            markdown: None,
             actions: vec![Action::Notice {
                 text: t.to_string(),
             }],
+            ..Default::default()
+        },
+        Kind::Completion => Response {
+            items: t
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .map(|l| CompletionItem {
+                    label: l.to_string(),
+                    insert: None,
+                    detail: None,
+                })
+                .collect(),
+            ..Default::default()
         },
     })
 }
@@ -987,6 +1059,52 @@ title = "要約"
     }
 
     #[cfg(unix)]
+    #[test]
+    fn completion_definitions_and_responses() {
+        let m = parse_manifest(
+            "name = \"絵文字\"\nmode = \"server\"\nrun = \"x\"\n[[completion]]\nid = \"emoji\"\ntrigger = \":\"\nmin_chars = 2\n",
+        )
+        .unwrap();
+        assert_eq!(m.completion[0].trigger, ":");
+        assert_eq!(m.completion[0].min_chars, 2);
+        // min_chars を省くと1
+        let m = parse_manifest(
+            "name = \"a\"\nmode = \"wasm\"\n[[completion]]\nid = \"c\"\ntrigger = \"@\"\n",
+        )
+        .unwrap();
+        assert_eq!(m.completion[0].min_chars, 1);
+        // 呼ぶたびに起動するプラグインには書けない（入力のたびに起動することになる）
+        assert!(parse_manifest(
+            "name = \"a\"\nrun = \"x\"\n[[completion]]\nid = \"c\"\ntrigger = \":\"\n"
+        )
+        .is_err());
+        // trigger は英数字以外の1文字
+        for bad in ["::", "a", "", " "] {
+            let text = format!(
+                "name = \"a\"\nmode = \"server\"\nrun = \"x\"\n[[completion]]\nid = \"c\"\ntrigger = \"{bad}\"\n"
+            );
+            assert!(parse_manifest(&text).is_err(), "{bad:?}");
+        }
+        // 返事: JSON の items、または1行1つの候補
+        let r = parse_response(
+            Kind::Completion,
+            r#"{"items":[{"label":"smile","insert":"😄","detail":"笑顔"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(r.items[0].insert.as_deref(), Some("😄"));
+        let r = parse_response(Kind::Completion, "a\n\nb\n").unwrap();
+        assert_eq!(
+            r.items.iter().map(|i| i.label.as_str()).collect::<Vec<_>>(),
+            ["a", "b"]
+        );
+        // 依頼には入力した語が入る
+        let mut req = Request::new(Kind::Completion, "emoji", Path::new("/v"));
+        req.prefix = Some("smi".into());
+        let json = serde_json::to_value(&req).unwrap();
+        assert_eq!(json["kind"], "completion");
+        assert_eq!(json["prefix"], "smi");
+    }
+
     #[test]
     fn server_plugins_can_ask_the_vault() {
         // python3 が無い環境では確かめない

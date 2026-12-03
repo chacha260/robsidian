@@ -1649,6 +1649,22 @@ pub fn completion_start(text: &str, cursor: usize) -> Option<usize> {
 ///
 /// egui の `Galley::pos_from_cursor` は先頭の行から順にたどるので、長いノートで装飾ごとに呼ぶと遅い
 /// （行数 × 装飾の数）。行ごとの先頭の文字位置を覚えておき、二分探索で引く。
+/// プラグインの補完: カーソルの前が「`trigger` + 空白を含まない語」なら、`trigger` のバイト位置。
+/// `trigger` は行頭か空白の直後にあること（`http://` の `:` などで始めないように）
+pub fn trigger_start(text: &str, cursor: usize, trigger: char) -> Option<usize> {
+    let cursor = cursor.min(text.len());
+    let line_start = text[..cursor].rfind('\n').map_or(0, |i| i + 1);
+    let before = &text[line_start..cursor];
+    let at = before.rfind(trigger)?;
+    let word = &before[at + trigger.len_utf8()..];
+    if word.contains(char::is_whitespace) {
+        return None;
+    }
+    let prev = before[..at].chars().next_back();
+    prev.is_none_or(char::is_whitespace)
+        .then_some(line_start + at)
+}
+
 pub struct RowIndex {
     /// 各行の先頭の文字位置
     starts: Vec<usize>,
@@ -1691,6 +1707,19 @@ impl RowIndex {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plugin_completion_trigger() {
+        assert_eq!(trigger_start("a :smi", 6, ':'), Some(2));
+        assert_eq!(trigger_start(":smi", 4, ':'), Some(0));
+        assert_eq!(trigger_start("x\n@太郎", "x\n@太郎".len(), '@'), Some(2));
+        // 空白の後でないと始めない
+        assert_eq!(trigger_start("http://x", 8, ':'), None);
+        // 語の途中に空白があれば終わり
+        assert_eq!(trigger_start(":a b", 4, ':'), None);
+        // 入力したばかり（語が空）でも位置は返す（何文字で聞くかは呼ぶ側が決める）
+        assert_eq!(trigger_start("a :", 3, ':'), Some(2));
+    }
 
     #[test]
     fn helpers() {

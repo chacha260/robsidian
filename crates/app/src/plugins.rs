@@ -50,6 +50,13 @@ pub enum Origin {
         path: String,
         version: u64,
     },
+    /// 入力のたびの補完。頼んだときのノート・`trigger` の位置・入力した語
+    Completion {
+        plugin: String,
+        path: String,
+        start: usize,
+        prefix: String,
+    },
 }
 
 pub struct Job {
@@ -300,7 +307,16 @@ impl Plugins {
 
     /// 実行中のプラグインの名前（ステータスバーに出す）
     pub fn running(&self) -> impl Iterator<Item = &str> {
-        self.jobs.iter().map(|j| j.name.as_str())
+        // 補完は入力のたびに頼むので、ステータスバーには出さない
+        self.jobs
+            .iter()
+            .filter(|j| !matches!(j.origin, Origin::Completion { .. }))
+            .map(|j| j.name.as_str())
+    }
+
+    /// 返事を待っている依頼があるか（常駐するプラグインの返事を確かめるため、描き直しを続ける）
+    pub fn waiting(&self) -> bool {
+        !self.jobs.is_empty()
     }
 
     /// プレビューの ```lang のうち、プラグインが描くものを結果の Markdown に置き換える。
