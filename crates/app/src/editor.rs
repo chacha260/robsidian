@@ -121,6 +121,8 @@ pub enum DecoKind {
     Math { tex: String, display: bool },
     /// 文中の画像（範囲は幅を確保した1文字。中身はリンク先と描く大きさ）
     InlineImage(String, Vec2),
+    /// ` ```rob-query ` ブロックの結果（範囲はブロック全体、中身はクエリ）。最初の行の高さに結果の場所を確保する
+    Query(String),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -145,6 +147,8 @@ pub struct Options<'a> {
     pub callout_open: &'a dyn Fn(usize) -> Option<bool>,
     /// 数式（TeX, 表示数式か）を描いたときの大きさ。描けなければ None
     pub math: &'a dyn Fn(&str, bool) -> Option<Vec2>,
+    /// クエリブロックの結果を描く高さ（前回の描画で測った値）。結果を描かないなら None
+    pub query: &'a dyn Fn(&str) -> Option<f32>,
     /// frontmatterを畳む（プロパティ欄を出しているとき）
     pub hide_frontmatter: bool,
     /// 検索で一致した範囲（バイト位置）と、そのうち選択中のものの番号
@@ -751,6 +755,8 @@ fn layout_part(text: &str, opt: &Options, frontmatter: bool, line_base: usize) -
     let mut math_block: Option<(usize, bool, usize, f32, String)> = None;
     // 処理中のコードブロックの色分け結果: (本文の最初の行, 行ごとの (色, バイト数))
     let mut code: Option<(usize, highlight::Lines)> = None;
+    // 結果を描いているクエリブロックの最後の行（その行まで高さ0で隠す）
+    let mut query_end: Option<usize> = None;
     let lines: Vec<&str> = text.split_inclusive('\n').collect();
     fn content(raw: &str) -> &str {
         raw.trim_end_matches(['\n', '\r'])
@@ -777,6 +783,16 @@ fn layout_part(text: &str, opt: &Options, frontmatter: bool, line_base: usize) -
             continue;
         }
 
+        if let Some(end) = query_end {
+            let mut gone = p.mark(true);
+            gone.line_height = Some(0.0);
+            p.push(raw, gone);
+            if n >= end {
+                query_end = None;
+            }
+            continue;
+        }
+
         let marker = {
             let b = trimmed.as_bytes();
             b.first()
@@ -784,6 +800,41 @@ fn layout_part(text: &str, opt: &Options, frontmatter: bool, line_base: usize) -
                 .map(|&c| (c, b.iter().take_while(|&&x| x == c).count()))
                 .filter(|&(_, len)| len >= 3)
         };
+        // ライブ表示: カーソルが触れていない ```rob-query ブロックは、結果を描く
+        if let (None, Some((ch, len)), true) = (fence, marker, opt.live) {
+            let lang = trimmed.trim_start_matches(['`', '~']).trim();
+            let end = (lang == "rob-query")
+                .then(|| {
+                    (n + 1..lines.len()).find(|&i| {
+                        let t = content(lines[i]).trim_start();
+                        let run = t.bytes().take_while(|&c| c == ch).count();
+                        run >= len && t[run..].trim().is_empty()
+                    })
+                })
+                .flatten();
+            if let Some(end) = end {
+                let block: usize = lines[n..=end].iter().map(|l| l.chars().count()).sum();
+                let query: String = lines[n + 1..end]
+                    .iter()
+                    .map(|l| content(l).trim())
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                let height = (opt.query)(query.trim());
+                if let Some(height) = height.filter(|_| p.hidden(p.chars..p.chars + block)) {
+                    let start = p.chars;
+                    let mut first = p.mark(true);
+                    first.line_height = Some(height + 8.0);
+                    first.valign = Align::TOP;
+                    p.push(raw, first);
+                    p.deco(
+                        DecoKind::Query(query.trim().to_string()),
+                        start..start + block,
+                    );
+                    query_end = Some(end);
+                    continue;
+                }
+            }
+        }
         let closes =
             matches!((marker, fence), (Some((c, l)), Some((oc, ol))) if c == oc && l >= ol);
         if fence.is_some() || marker.is_some() {
@@ -1677,6 +1728,7 @@ mod tests {
                 image: &image,
                 note_embed: &|_: &str| None,
                 callout_open: &|_: usize| None,
+                query: &|_: &str| None,
                 math: &|tex: &str, display: bool| {
                     Some(Vec2::new(
                         tex.len() as f32 * 7.0,
@@ -1703,6 +1755,7 @@ mod tests {
             image: &|t: &str| (t == "pic.png").then_some(Vec2::new(100.0, 50.0)),
             note_embed: &|_: &str| None,
             callout_open,
+            query: &|q: &str| (!q.is_empty()).then_some(40.0),
             math: &|tex: &str, display: bool| {
                 Some(Vec2::new(
                     tex.len() as f32 * 7.0,
@@ -1714,8 +1767,39 @@ mod tests {
     }
 
     #[test]
+    fn query_block_shows_results_unless_cursor_touches() {
+        let colors = Colors::new(true);
+        let folds = |_: usize| None;
+        let text = "a\n```rob-query\ntask:todo\n```\nb\n";
+        let opt = options_for_test(&colors, None, &folds);
+        let l = layout(text, &opt);
+        let q = l
+            .decos
+            .iter()
+            .find(|d| matches!(&d.kind, DecoKind::Query(q) if q == "task:todo"))
+            .expect("結果を描く");
+        // 範囲はブロック全体（```rob-query から ``` の改行まで）
+        assert_eq!(
+            q.chars,
+            2..2 + "```rob-query\ntask:todo\n```\n".chars().count()
+        );
+        // カーソルが触れていればソースを見せる
+        let opt = options_for_test(&colors, Some((5, 5)), &folds);
+        assert!(!layout(text, &opt)
+            .decos
+            .iter()
+            .any(|d| matches!(d.kind, DecoKind::Query(_))));
+        // 閉じていないブロックはソースのまま
+        let opt = options_for_test(&colors, None, &folds);
+        assert!(!layout("```rob-query\ntask:todo\n", &opt)
+            .decos
+            .iter()
+            .any(|d| matches!(d.kind, DecoKind::Query(_))));
+    }
+
+    #[test]
     fn block_cache_matches_full_layout() {
-        let doc = "---\na: b\n\nc: d\n---\n# 見出し\n\n本文 **太字** [[リンク]]\n続き\n\n```rust\nfn a() {}\n\nfn b() {}\n```\n\n$$\nx\n\ny\n$$\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\n> [!note]- 畳む\n> 中身\n\n> [!tip]\n> 本文\n\n- [ ] タスク\n- 項目\n\n---\n\n![[pic.png]]\n\n```\n閉じない\n\nコード";
+        let doc = "---\na: b\n\nc: d\n---\n# 見出し\n\n本文 **太字** [[リンク]]\n続き\n\n```rust\nfn a() {}\n\nfn b() {}\n```\n\n$$\nx\n\ny\n$$\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\n> [!note]- 畳む\n> 中身\n\n> [!tip]\n> 本文\n\n- [ ] タスク\n- 項目\n\n```rob-query\ntask:todo\n```\n\n---\n\n![[pic.png]]\n\n```\n閉じない\n\nコード";
         // 空行を挟まずに書いたもの（表やコールアウトのすぐ後に本文、見出しの連続など）
         let tight = "# 一\n## 二\n本文\n| a | b |\n|---|---|\n| 1 | 2 |\n続き\n> [!note]+ 開く\n> 中\n後\n> 引用\n- [x] 済\n```\nx\n```\n$$\nz\n$$\n終わり $y$ **b**\n";
         for doc in [doc, tight] {
@@ -1962,6 +2046,7 @@ mod tests {
                 image: &image,
                 note_embed: &|_: &str| None,
                 callout_open: &|_: usize| None,
+                query: &|_: &str| None,
                 math: &|tex: &str, display: bool| {
                     Some(Vec2::new(
                         tex.len() as f32 * 7.0,
@@ -2011,6 +2096,7 @@ mod tests {
                 image: &image,
                 note_embed: &|_: &str| None,
                 callout_open: &|_: usize| None,
+                query: &|_: &str| None,
                 math: &|tex: &str, display: bool| {
                     Some(Vec2::new(
                         tex.len() as f32 * 7.0,
@@ -2049,6 +2135,7 @@ mod tests {
                 image: &image,
                 note_embed: &embed,
                 callout_open: &|_: usize| None,
+                query: &|_: &str| None,
                 math: &|_: &str, _: bool| None,
                 hide_frontmatter: false,
             },
@@ -2210,6 +2297,7 @@ mod tests {
                     image: &image,
                     note_embed: &|_: &str| None,
                     callout_open: &open,
+                    query: &|_: &str| None,
                     math: &|_: &str, _: bool| None,
                     hide_frontmatter: false,
                 },

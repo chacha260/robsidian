@@ -650,6 +650,9 @@ pub struct App {
     embed_cache: CommonMarkCache,
     /// 埋め込んだノートを描いた高さ（次の組版で場所を確保するために覚えておく）
     embed_heights: HashMap<String, f32>,
+    /// ライブ表示のクエリブロック: 結果を描いた高さ（クエリ@幅 → 高さ）と、結果のMarkdown（クエリ → (索引の世代, 日付, Markdown)）
+    query_heights: HashMap<String, f32>,
+    query_results: HashMap<String, (u64, chrono::NaiveDate, String)>,
     /// 未リンクの言及: (索引の世代, ノートのパス, 結果)
     mentions: Option<(u64, String, Vec<Mention>)>,
     graph: Graph,
@@ -745,6 +748,8 @@ impl App {
             hover_cache: CommonMarkCache::default(),
             embed_cache: CommonMarkCache::default(),
             embed_heights: HashMap::new(),
+            query_heights: HashMap::new(),
+            query_results: HashMap::new(),
             mentions: None,
             graph: Graph::new(true),
             show_graph: false,
@@ -4504,6 +4509,9 @@ impl App {
             hover_cache,
             embed_cache,
             embed_heights,
+            query_heights,
+            query_results,
+            generation,
             find: find_bar,
             vim: vim_state,
             theme,
@@ -4810,6 +4818,15 @@ impl App {
         let embed_key = |path: &str, heading: Option<&str>| {
             format!("{path}#{}@{}", heading.unwrap_or(""), max_width as u32)
         };
+        let query_key = |query: &str| format!("{query}@{}", max_width as u32);
+        let query_height = |query: &str| -> Option<f32> {
+            Some(
+                query_heights
+                    .get(&query_key(query))
+                    .copied()
+                    .unwrap_or(EMBED_ESTIMATE),
+            )
+        };
         let note_embed = |target: &str| -> Option<f32> {
             let (note, heading) = hover::split_target(target);
             let path = vault.resolve(note, &note_path)?;
@@ -4892,6 +4909,7 @@ impl App {
                     note_embed: &note_embed,
                     math: &math_size,
                     callout_open: &callout_open,
+                    query: &query_height,
                     hide_frontmatter: live && cfg.features.properties,
                     marks,
                     current_mark,
@@ -5359,6 +5377,56 @@ impl App {
                     let used = (child.min_rect().height() + 16.0).min(EMBED_MAX);
                     if (used - reserved).abs() > 1.0 {
                         embed_heights.insert(key, used);
+                        tab.layout_stale = true;
+                        ctx.request_repaint();
+                    }
+                }
+                editor::DecoKind::Query(query) => {
+                    // 結果は索引が変わるか日付が変わったときだけ作り直す
+                    let today = chrono::Local::now().date_naive();
+                    let fresh = query_results
+                        .get(query)
+                        .is_some_and(|(g, d, _)| *g == *generation && *d == today);
+                    if !fresh {
+                        // リンクをプレビューと同じ形にする
+                        let md = preview::to_preview(
+                            &preview::render_query(query, vault, today),
+                            &tab.path,
+                            vault,
+                        );
+                        query_results.insert(query.clone(), (*generation, today, md));
+                    }
+                    let Some((_, _, md)) = query_results.get(query) else {
+                        continue;
+                    };
+                    let key = query_key(query);
+                    let reserved = query_heights.get(&key).copied().unwrap_or(EMBED_ESTIMATE);
+                    let rect = egui::Rect::from_min_size(
+                        egui::pos2(left, a.top() + 2.0),
+                        egui::vec2((right - left).max(80.0), reserved),
+                    );
+                    behind.push(egui::Shape::rect_filled(rect, 4.0, colors.code_bg));
+                    let inner = rect.shrink2(egui::vec2(14.0, 8.0));
+                    let mut child = ui.new_child(
+                        egui::UiBuilder::new()
+                            .max_rect(egui::Rect::from_min_size(
+                                inner.min,
+                                egui::vec2(inner.width(), f32::INFINITY),
+                            ))
+                            .layout(Layout::top_down(Align::Min)),
+                    );
+                    child.set_clip_rect(rect.intersect(clip));
+                    CommonMarkViewer::new()
+                        .max_image_width(Some(inner.width().max(80.0) as usize))
+                        .show_with_id(
+                            egui::Id::unique(("query", &tab.path, query)),
+                            &mut child,
+                            embed_cache,
+                            md,
+                        );
+                    let used = (child.min_rect().height() + 16.0).min(EMBED_MAX);
+                    if (used - reserved).abs() > 1.0 {
+                        query_heights.insert(key, used);
                         tab.layout_stale = true;
                         ctx.request_repaint();
                     }

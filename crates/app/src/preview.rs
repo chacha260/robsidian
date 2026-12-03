@@ -254,7 +254,7 @@ fn note_link(path: &str) -> String {
     format!("[[{stem}|{name}]]")
 }
 
-fn render_query(query: &str, vault: &Vault, today: chrono::NaiveDate) -> String {
+pub fn render_query(query: &str, vault: &Vault, today: chrono::NaiveDate) -> String {
     let mut md = String::new();
     let errors = search::query_errors(query);
     let caption = |n: usize| format!("> クエリ `{query}` ・{n}件\n\n");
