@@ -307,9 +307,14 @@ enum Action {
         target: String,
         from: String,
     },
-    Activate(usize),
-    /// タブ（パス）を、そのペインの、そのタブの前（無ければ最後）に移す
-    MoveTab(String, usize, Option<String>),
+    /// タブ（パス）を、元のペインから、そのペインの、そのタブの前（無ければ最後）に移す
+    MoveTab(String, usize, usize, Option<String>),
+    /// タブ（パス）を、元のペインから、そのペインの右（下）に落として新しいペインを作る
+    SplitWith(String, usize, usize, crate::panes::Dir),
+    /// そのペインのタブを表示する
+    ActivateIn(usize, usize),
+    /// そのペインのタブを閉じる（ほかのペインにも出ていれば、そのペインから除くだけ）
+    CloseIn(usize, usize),
     /// プラグインに補完の候補を聞く（プラグイン, 補完の id, ノート, trigger の位置, 入力した語, 行）
     PluginComplete {
         plugin: String,
@@ -322,7 +327,6 @@ enum Action {
     ClosePane(usize),
     /// すべてのノートでプロパティの名前を変える（元の名前, 新しい名前）
     RenameProperty(String, String),
-    Close(usize),
     Search(String),
     Dialog(Dialog),
     OpenVault(PathBuf),
@@ -1515,12 +1519,13 @@ impl App {
                 }
             }
             Command::Save => self.save_all(),
-            Command::CloseTab => self.close_tab(self.active),
+            Command::CloseTab => self.close_in(self.panes.focused, self.active),
             Command::NextTab | Command::PrevTab => {
                 // 同じペインのタブを順に
-                let next = self
-                    .current()
-                    .and_then(|t| self.panes.cycle(&t.path, cmd == Command::NextTab));
+                let next = self.current().and_then(|t| {
+                    self.panes
+                        .cycle(self.panes.focused, &t.path, cmd == Command::NextTab)
+                });
                 if let Some(i) = next.and_then(|p| self.tabs.iter().position(|t| t.path == p)) {
                     self.active = i;
                     self.show_graph = false;
@@ -3177,38 +3182,14 @@ impl App {
         }
     }
 
-    /// フォーカスのあるペインを分ける。新しいペインには、最近開いた別のノートを出す
+    /// フォーカスのあるペインを分ける。新しいペインには同じノートを出す
     fn split_pane(&mut self, dir: crate::panes::Dir) {
         let Some(current) = self.current().map(|t| t.path.clone()) else {
             self.toast("ノートを開いてから分割してください");
             return;
         };
-        // 同じペインにほかのタブがあれば、表示中のタブの次のものを移す。無ければ最近開いたノート
-        let in_pane = self.panes.cycle(&current, true).filter(|p| *p != current);
-        let candidate = in_pane.or_else(|| {
-            self.workspace
-                .recent
-                .iter()
-                .chain(self.tabs.iter().map(|t| &t.path))
-                .find(|p| {
-                    **p != current
-                        && self
-                            .panes
-                            .pane_of(p)
-                            .is_none_or(|id| self.panes.tabs(id).len() > 1)
-                        && self.vault.as_ref().is_some_and(|v| v.note(p).is_some())
-                })
-                .cloned()
-        });
-        let Some(path) = candidate else {
-            self.toast("分割して並べる、もう1つのノートを開いてください");
-            return;
-        };
-        if !self.tabs.iter().any(|t| t.path == path) {
-            if let Some(note) = self.vault.as_ref().and_then(|v| v.note(&path)) {
-                self.tabs.push(Tab::new(path.clone(), note.text.clone()));
-            }
-        }
+        // Obsidian と同じく、新しいペインにも同じノートを出す（それぞれ別の場所を見たり書いたりできる）
+        let path = current;
         let id = self.panes.split(dir, &path);
         self.focus_pane(id);
     }
@@ -3225,8 +3206,6 @@ impl App {
 
     /// タブの並び。ドラッグで並べ替えたり、ほかのペインへ移したりできる
     fn tab_bar(&mut self, ui: &mut egui::Ui, pane: usize, actions: &mut Vec<Action>) {
-        #[derive(Clone)]
-        struct TabDrag(String);
         let paths = self.panes.tabs(pane).to_vec();
         let current = self.panes.current(pane).map(str::to_string);
         let focused = pane == self.panes.focused;
@@ -3240,8 +3219,8 @@ impl App {
             let mark = if tab.dirty { " ●" } else { "" };
             let title = format!("{}{mark}", tab.title());
             let drag = ui.dnd_drag_source(
-                egui::Id::unique(("tab-drag", path)),
-                TabDrag(path.clone()),
+                egui::Id::unique(("tab-drag", path, pane)),
+                TabDrag(path.clone(), pane),
                 |ui| {
                     let text = if selected && !focused {
                         RichText::new(title).weak()
@@ -3261,17 +3240,22 @@ impl App {
                 }
             }
             if let Some(dragged) = drag.response.dnd_release_payload::<TabDrag>() {
-                actions.push(Action::MoveTab(dragged.0.clone(), pane, Some(path.clone())));
+                actions.push(Action::MoveTab(
+                    dragged.0.clone(),
+                    dragged.1,
+                    pane,
+                    Some(path.clone()),
+                ));
             }
             if label.clicked() {
-                actions.push(Action::Activate(i));
+                actions.push(Action::ActivateIn(pane, i));
             }
             if label.middle_clicked() {
-                actions.push(Action::Close(i));
+                actions.push(Action::CloseIn(pane, i));
             }
             label.context_menu(|ui| {
                 if ui.button("閉じる").clicked() {
-                    actions.push(Action::Close(i));
+                    actions.push(Action::CloseIn(pane, i));
                 }
                 if self.cfg.features.bookmarks && ui.button("ブックマークに追加 / 解除").clicked()
                 {
@@ -3294,7 +3278,7 @@ impl App {
                     .on_hover_text("閉じる (Ctrl+W)")
                     .clicked()
             {
-                actions.push(Action::Close(i));
+                actions.push(Action::CloseIn(pane, i));
             }
         }
         // 並びの後ろに落としたら、このペインの最後に移す
@@ -3311,7 +3295,7 @@ impl App {
             );
         }
         if let Some(dragged) = resp.dnd_release_payload::<TabDrag>() {
-            actions.push(Action::MoveTab(dragged.0.clone(), pane, None));
+            actions.push(Action::MoveTab(dragged.0.clone(), dragged.1, pane, None));
         }
     }
 
@@ -3436,14 +3420,32 @@ impl App {
                 .rect_filled(top, 0.0, ui.visuals().selection.stroke.color);
         }
         ui.separator();
-        if !focused {
-            // フォーカスの無いペインのエディタが、フォーカスを取らないようにする
-            self.tabs[idx].focus = false;
-        }
+        // フォーカスの無いペインのエディタが、フォーカスやカーソルの指定を取らないようにする
+        // （同じノートをフォーカスのあるペインにも出しているとき、そちらに残す）
+        let stash = (!focused).then(|| {
+            let t = &mut self.tabs[idx];
+            (
+                std::mem::take(&mut t.focus),
+                t.place_cursor.take(),
+                t.select.take(),
+                t.jump.take(),
+            )
+        });
         let saved = self.active;
+        let saved_pane = set_pane(id);
         self.active = idx;
+        let body = ui.available_rect_before_wrap();
         self.view_ui(ui, actions);
         self.active = saved;
+        set_pane(saved_pane);
+        if let Some((focus, place, select, jump)) = stash {
+            let t = &mut self.tabs[idx];
+            t.focus |= focus;
+            t.place_cursor = t.place_cursor.or(place);
+            t.select = t.select.take().or(select);
+            t.jump = t.jump.or(jump);
+        }
+        self.drop_zone(ui, body, id, actions);
         // フォーカスの無いペインの中を押したら、そちらに移る
         if !focused && ui.input(|i| i.pointer.any_pressed()) && ui.rect_contains_pointer(rect) {
             self.pane_clicked = Some(id);
@@ -3465,6 +3467,32 @@ impl App {
         }
     }
 
+    /// そのペインのタブを閉じる。同じノートをほかのペインにも出していれば、このペインから除くだけ
+    fn close_in(&mut self, pane: usize, idx: usize) {
+        let Some(path) = self.tabs.get(idx).map(|t| t.path.clone()) else {
+            return;
+        };
+        if self.panes.count(&path) <= 1 {
+            return self.close_tab(idx);
+        }
+        let next = self.panes.cycle(pane, &path, true).filter(|p| *p != path);
+        self.panes.remove_from(pane, &path);
+        // このペインの次のタブ（無ければ、残っているペイン）を表示する
+        let to = if self.panes.panes.contains_key(&pane) {
+            pane
+        } else {
+            self.panes.focused
+        };
+        match next.and_then(|p| self.tabs.iter().position(|t| t.path == p)) {
+            Some(i) if to == pane => {
+                self.active = i;
+                self.panes.focused = pane;
+            }
+            _ => self.focus_pane(to),
+        }
+        self.completion = None;
+    }
+
     fn close_tab(&mut self, idx: usize) {
         if idx >= self.tabs.len() {
             return;
@@ -3472,7 +3500,11 @@ impl App {
         // アクティブなタブを閉じたら、同じペインの次のタブに移る
         let path = self.tabs[idx].path.clone();
         let next = (idx == self.active)
-            .then(|| self.panes.cycle(&path, true).filter(|p| *p != path))
+            .then(|| {
+                self.panes
+                    .cycle(self.panes.focused, &path, true)
+                    .filter(|p| *p != path)
+            })
             .flatten();
         self.save_tab(idx);
         self.tabs.remove(idx);
@@ -3512,14 +3544,21 @@ impl App {
                 let body = "views:\n  - type: table\n    name: 表\n";
                 self.create_file("無題のベース", "base", body, ctx);
             }
-            Action::Activate(i) => {
-                self.active = i;
-                self.show_graph = false;
-                self.completion = None;
+            Action::ActivateIn(pane, i) => {
+                if i < self.tabs.len() {
+                    self.active = i;
+                    self.panes.focused = pane;
+                    self.show_graph = false;
+                    self.completion = None;
+                }
             }
-            Action::Close(i) => self.close_tab(i),
-            Action::MoveTab(path, pane, before) => {
-                self.panes.move_tab(&path, pane, before.as_deref());
+            Action::CloseIn(pane, i) => self.close_in(pane, i),
+            Action::SplitWith(path, from, target, dir) => {
+                let id = self.panes.split_with(&path, from, target, dir);
+                self.focus_pane(id);
+            }
+            Action::MoveTab(path, from, pane, before) => {
+                self.panes.move_tab(&path, from, pane, before.as_deref());
                 if let Some(i) = self.tabs.iter().position(|t| t.path == path) {
                     self.active = i;
                     self.show_graph = false;
@@ -4602,8 +4641,13 @@ impl App {
         if self.cfg.view_mode != ViewMode::Preview {
             self.find_bar(ui);
         }
+        set_pane(self.panes.focused);
         if !self.panes.is_split() {
-            return self.view_ui(ui, actions);
+            let body = ui.available_rect_before_wrap();
+            self.view_ui(ui, actions);
+            let id = self.panes.focused;
+            self.drop_zone(ui, body, id, actions);
+            return;
         }
         // 分割の木に沿って、ペインを並べて描く
         self.pane_clicked = None;
@@ -4616,10 +4660,71 @@ impl App {
                 && self
                     .panes
                     .current(id)
-                    .is_some_and(|p| ui.ctx().memory(|m| m.has_focus(editor_id(p))))
+                    .is_some_and(|p| ui.ctx().memory(|m| m.has_focus(editor_id_in(p, id))))
         });
         if let Some(id) = self.pane_clicked.or(editor_focus) {
             self.focus_pane(id);
+        }
+        set_pane(self.panes.focused);
+    }
+
+    /// タブをペインの本文の上でドラッグしているとき、落とし先を見せる。
+    /// 右端・下端に落とすとそちらに新しいペインを作り、真ん中に落とすとこのペインに移す
+    fn drop_zone(
+        &mut self,
+        ui: &mut egui::Ui,
+        rect: egui::Rect,
+        pane: usize,
+        actions: &mut Vec<Action>,
+    ) {
+        use crate::panes::Dir;
+        let ctx = ui.ctx().clone();
+        let Some(drag) = egui::DragAndDrop::payload::<TabDrag>(&ctx) else {
+            return;
+        };
+        let Some(pos) = ctx.pointer_interact_pos().filter(|p| rect.contains(*p)) else {
+            return;
+        };
+        // 右の4分の1・下の4分の1は分割、それ以外はこのペインへ
+        let zone = if pos.x > rect.right() - rect.width() * 0.25 {
+            Some((
+                Dir::Row,
+                egui::Rect::from_min_max(egui::pos2(rect.center().x, rect.top()), rect.max),
+            ))
+        } else if pos.y > rect.bottom() - rect.height() * 0.25 {
+            Some((
+                Dir::Column,
+                egui::Rect::from_min_max(egui::pos2(rect.left(), rect.center().y), rect.max),
+            ))
+        } else {
+            None
+        };
+        let fill = ui.visuals().selection.bg_fill.gamma_multiply(0.25);
+        let stroke = egui::Stroke::new(2.0, ui.visuals().selection.stroke.color);
+        let shown = zone.map_or(rect, |(_, r)| r);
+        let painter = ctx.layer_painter(egui::LayerId::new(
+            egui::Order::Foreground,
+            egui::Id::unique(("tab-drop", pane)),
+        ));
+        painter.rect(
+            shown.shrink(2.0),
+            6.0,
+            fill,
+            stroke,
+            egui::StrokeKind::Inside,
+        );
+        let released = ctx.input(|i| i.pointer.any_released());
+        if released {
+            egui::DragAndDrop::clear_payload(&ctx);
+            match zone {
+                Some((dir, _)) => {
+                    actions.push(Action::SplitWith(drag.0.clone(), drag.1, pane, dir));
+                }
+                None if drag.1 != pane => {
+                    actions.push(Action::MoveTab(drag.0.clone(), drag.1, pane, None));
+                }
+                None => {}
+            }
         }
     }
 
@@ -6091,7 +6196,7 @@ impl App {
         // チェックボックスのクリックを受けるため、描画用の複製を渡す（変化したら元のノートに反映する）
         let mut rendered = src.clone();
         ScrollArea::vertical()
-            .id_salt(("preview-scroll", &tab.path))
+            .id_salt(("preview-scroll", &tab.path, PANE.with(std::cell::Cell::get)))
             .auto_shrink(false)
             .show(ui, |ui| {
                 let side = side_margin(ui.available_width(), cfg);
@@ -7035,9 +7140,27 @@ fn selection_bytes(ctx: &egui::Context, tab: &Tab) -> std::ops::Range<usize> {
     }
 }
 
-fn editor_id(path: &str) -> egui::Id {
-    egui::Id::unique(("editor", path))
+thread_local! {
+    /// 描いている（なければフォーカスのある）ペインの番号。同じノートを2つのペインに出したとき、
+    /// エディタの状態（カーソル・スクロール・元に戻す）をペインごとに分けるため、エディタの id に含める
+    static PANE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
+
+fn set_pane(id: usize) -> usize {
+    PANE.with(|p| p.replace(id))
+}
+
+fn editor_id(path: &str) -> egui::Id {
+    editor_id_in(path, PANE.with(std::cell::Cell::get))
+}
+
+fn editor_id_in(path: &str, pane: usize) -> egui::Id {
+    egui::Id::unique(("editor", path, pane))
+}
+
+/// ペインの間でタブをドラッグするときの荷物（ノート, 元のペイン）
+#[derive(Clone)]
+struct TabDrag(String, usize);
 
 /// エディタの本文を書き換え、変更前の状態を「元に戻す」の履歴に積み、選択範囲を設定する。
 fn replace_text_undoable(
