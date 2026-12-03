@@ -210,6 +210,50 @@ pub fn remove(text: &str, key: &str) -> String {
     out
 }
 
+/// プロパティの名前として使えるか（`キー: 値` の形を崩さないもの）。使えなければ理由
+pub fn check_key(key: &str) -> Result<(), String> {
+    let k = key.trim();
+    if k.is_empty() {
+        return Err("名前が空です".into());
+    }
+    if k.contains([':', '\n', '\r']) {
+        return Err("名前に : と改行は使えません".into());
+    }
+    if k.starts_with([
+        '#', '-', '[', '{', '"', '\'', '&', '*', '!', '|', '>', '%', '@', '`', '?',
+    ]) {
+        return Err(format!(
+            "名前の先頭に {} は使えません",
+            k.chars().next().unwrap_or(' ')
+        ));
+    }
+    Ok(())
+}
+
+/// プロパティの名前を変えた本文。値の書き方はそのまま残す。
+/// 新しい名前が使えない・もうある・元の名前が無ければ、理由を返す
+pub fn rename(text: &str, old: &str, new: &str) -> Result<String, String> {
+    let new = new.trim();
+    check_key(new)?;
+    let props = read(text).ok_or("frontmatter がありません")?;
+    let p = props
+        .iter()
+        .find(|p| p.key == old)
+        .ok_or_else(|| format!("「{old}」はありません"))?;
+    if new == old {
+        return Ok(text.to_string());
+    }
+    if props.iter().any(|q| q.key == new) {
+        return Err(format!("「{new}」はもうあります"));
+    }
+    // キーの行の `:` の手前までを置き換える（キーの前後の空白も含めて）
+    let line = &text[p.range.start..];
+    let colon = line.find(':').ok_or("キーの行に : がありません")?;
+    let mut out = text.to_string();
+    out.replace_range(p.range.start..p.range.start + colon, new);
+    Ok(out)
+}
+
 /// frontmatterの行（`---` を含む）の範囲。無ければ None。
 pub fn block(text: &str) -> Option<Range<usize>> {
     bounds(text).map(|(_, end)| 0..end)
@@ -406,5 +450,27 @@ mod tests {
         let text = set_plain("---\ndone: false\n---\n本文", "done", "true");
         assert_eq!(text, "---\ndone: true\n---\n本文");
         assert_eq!(read(&text).unwrap()[0].value, t("true"));
+    }
+
+    #[test]
+    fn rename_keeps_values() {
+        let text = "---\ntitle: A\ntags:\n  - x\n  - y\nstatus: \"draft\" # memo\n---\nbody\n";
+        let out = rename(text, "tags", "labels").unwrap();
+        assert_eq!(
+            out,
+            "---\ntitle: A\nlabels:\n  - x\n  - y\nstatus: \"draft\" # memo\n---\nbody\n"
+        );
+        // 値の書き方（引用符・コメント）は変えない
+        let out = rename(text, "status", "状態").unwrap();
+        assert!(out.contains("状態: \"draft\" # memo\n"));
+        // もうある名前・無い名前・使えない名前
+        assert!(rename(text, "title", "status").is_err());
+        assert!(rename(text, "nope", "x").is_err());
+        assert!(rename(text, "title", "a:b").is_err());
+        assert!(rename(text, "title", " ").is_err());
+        assert!(rename(text, "title", "#x").is_err());
+        assert!(rename("no frontmatter", "a", "b").is_err());
+        // 同じ名前なら変えない
+        assert_eq!(rename(text, "title", "title").unwrap(), text);
     }
 }

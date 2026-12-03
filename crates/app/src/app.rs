@@ -320,6 +320,8 @@ enum Action {
         line: usize,
     },
     ClosePane(usize),
+    /// すべてのノートでプロパティの名前を変える（元の名前, 新しい名前）
+    RenameProperty(String, String),
     Close(usize),
     Search(String),
     Dialog(Dialog),
@@ -3096,6 +3098,60 @@ impl App {
         });
     }
 
+    /// すべてのノートでプロパティの名前を変える。開いているノートはタブを書き換え（Ctrl+Z で戻せる）、
+    /// ほかのノートは Vault を通して書く
+    fn rename_property(&mut self, old: &str, new: &str, ctx: &egui::Context) {
+        let mut done = 0;
+        let mut failed: Vec<(String, String)> = Vec::new();
+        for tab in &mut self.tabs {
+            let has = robsidian_core::props::read(&tab.text)
+                .is_some_and(|ps| ps.iter().any(|p| p.key == old));
+            if !has {
+                continue;
+            }
+            match robsidian_core::props::rename(&tab.text, old, new) {
+                Ok(text) => {
+                    let cursor = tab.cursor.min(text.len());
+                    let cursor = (0..=cursor)
+                        .rev()
+                        .find(|&c| text.is_char_boundary(c))
+                        .unwrap_or(0);
+                    replace_text_undoable(ctx, tab, text, cursor..cursor);
+                    done += 1;
+                }
+                Err(why) => failed.push((tab.path.clone(), why)),
+            }
+        }
+        let open: Vec<String> = self.tabs.iter().map(|t| t.path.clone()).collect();
+        let Some(vault) = self.vault.as_mut() else {
+            return;
+        };
+        match vault.rename_property(old, new, &|p: &str| open.iter().any(|o| o == p)) {
+            Ok((written, more_failed)) => {
+                done += written.len();
+                failed.extend(more_failed);
+            }
+            Err(e) => return self.toast(format!("名前を変えられません: {e:#}")),
+        }
+        self.generation += 1;
+        self.props_panel.forget_types();
+        let mut msg = format!("プロパティ「{old}」を「{new}」に変えました（{done}ノート）");
+        if !failed.is_empty() {
+            let names: Vec<String> = failed
+                .iter()
+                .take(3)
+                .map(|(p, why)| format!("{p}: {why}"))
+                .collect();
+            msg.push_str(&format!(
+                "。{}ノートは変えられませんでした（{}{}）",
+                failed.len(),
+                names.join("、"),
+                if failed.len() > 3 { "…" } else { "" }
+            ));
+        }
+        self.toast(msg);
+    }
+
     /// ペインの並びを、開いているタブとアクティブなタブに合わせる（毎回の描画の前）
     fn sync_panes(&mut self) {
         let open: Vec<String> = self.tabs.iter().map(|t| t.path.clone()).collect();
@@ -3467,6 +3523,7 @@ impl App {
                 }
             }
             Action::ClosePane(id) => self.close_pane(id),
+            Action::RenameProperty(old, new) => self.rename_property(&old, &new, ctx),
             Action::PluginComplete {
                 plugin,
                 id,
@@ -5027,6 +5084,13 @@ impl App {
                                         props_panel.show(ui, &note_path, text, &colors, vault)
                                     {
                                         props_changed = Some(new);
+                                    }
+                                    if let Some(msg) = props_panel.message.take() {
+                                        actions.push(Action::Toast(msg));
+                                    }
+                                    if let Some((old, new)) = props_panel.pending_rename_all.take()
+                                    {
+                                        actions.push(Action::RenameProperty(old, new));
                                     }
                                     // 型を変えた: .obsidian/types.json に書く
                                     if let Some((key, ty)) = props_panel.pending_type.take() {
