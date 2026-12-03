@@ -3710,13 +3710,16 @@ impl App {
             if self.cfg.vim {
                 let label = match &self.vim.cmdline {
                     _ if self.vim.prompt().is_some() => self.vim.prompt().unwrap_or_default(),
-                    Some(line) => format!(":{line}"),
+                    Some(line) => format!("{}{line}", self.vim.cmdline_prefix()),
                     None => {
-                        let rec = self
+                        let mut rec = self
                             .vim
                             .recording()
                             .map(|r| format!(" 記録中 @{r}"))
                             .unwrap_or_default();
+                        if self.vim.selection_count() > 1 {
+                            rec.push_str(&format!(" {}か所", self.vim.selection_count()));
+                        }
                         format!("-- {} --{rec} {}", self.vim.mode_label(), self.vim.pending())
                     }
                 };
@@ -5665,6 +5668,7 @@ impl App {
                             (anchor, pb)
                         };
                         vim_state.anchor = anchor;
+                        vim_state.clear_extra();
                         tab.cursor = head;
                         vim_state.synced = Some((pb, sb, head));
                     }
@@ -5704,8 +5708,24 @@ impl App {
             };
             let rect = egui::Rect::from_min_size(here.left_top(), egui::vec2(width, here.height()));
             painter.rect_filled(rect, 1.0, colors.accent.gamma_multiply(0.45));
-            // 矩形選択（エディタの選択では表せないので、行ごとに塗る）
-            let blocks = vim_state.block_ranges(&tab.text, tab.cursor);
+            // 矩形選択と Helix のほかの選択（エディタの選択では表せないので、ここで塗る）
+            let mut blocks = vim_state.block_ranges(&tab.text, tab.cursor);
+            let extras = vim_state.extra_selections(&tab.text);
+            blocks.extend(extras.iter().map(|(r, _)| *r));
+            blocks.sort();
+            // ほかの選択の頭にも、ブロック型のカーソルを描く
+            for &(_, head) in &extras {
+                let c = editor::char_of_byte(&tab.text, head);
+                let (here, after) = (row(c), row(c + 1));
+                let width = if (after.top() - here.top()).abs() > 1.0 {
+                    size * 0.55
+                } else {
+                    (after.left() - here.left()).max(2.0)
+                };
+                let rect =
+                    egui::Rect::from_min_size(here.left_top(), egui::vec2(width, here.height()));
+                painter.rect_filled(rect, 1.0, colors.accent.gamma_multiply(0.45));
+            }
             let fill = ui.visuals().selection.bg_fill.gamma_multiply(0.6);
             let (mut last_byte, mut last_char) = (0, 0);
             for (a, b) in blocks {

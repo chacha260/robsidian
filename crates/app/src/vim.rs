@@ -151,6 +151,14 @@ pub struct Vim {
     block_eol: bool,
     /// `:s///c` の確認中
     confirm: Option<Confirm>,
+    /// Helix: 主の選択（`anchor` とカーソル）のほかの選択（起点, 頭）
+    extra: Vec<(usize, usize)>,
+    /// Helix: 選択ごとにヤンクしたもの（選択の数が同じなら、貼るときにそれぞれへ）
+    multi_yank: Vec<String>,
+    /// Helix: 挿入を終えたとき、同じ文字列を入れるほかの位置（挿入を始めたときのバイト位置）
+    multi_insert: Vec<usize>,
+    /// 入力中の行が `s`（選択の中を正規表現で選ぶ）のためのものか（でなければ `:` コマンド）
+    select_prompt: bool,
 }
 
 /// `:s///c`: 一致を1つずつ見せて、置き換えるかを聞く
@@ -195,6 +203,10 @@ impl Default for Vim {
             block_insert: None,
             block_eol: false,
             confirm: None,
+            extra: Vec::new(),
+            multi_yank: Vec::new(),
+            multi_insert: Vec::new(),
+            select_prompt: false,
         }
     }
 }
@@ -849,6 +861,40 @@ impl Vim {
         }
     }
 
+    /// 入力中の行の頭に出す文字（`:` コマンドか、`s` の正規表現か）
+    pub fn cmdline_prefix(&self) -> &'static str {
+        if self.select_prompt {
+            "選択の中で: "
+        } else {
+            ":"
+        }
+    }
+
+    /// Helix: 主のほかの選択（バイト範囲、終わりは含まない）と、その頭
+    pub fn extra_selections(&self, t: &str) -> Vec<((usize, usize), usize)> {
+        if !self.helix || self.mode == Mode::Insert {
+            return Vec::new();
+        }
+        self.extra
+            .iter()
+            .map(|&(a, h)| {
+                let (a, h) = (a.min(t.len()), h.min(t.len()));
+                let (lo, hi) = (a.min(h), a.max(h));
+                ((lo, next(t, hi).min(t.len()).max(hi)), h)
+            })
+            .collect()
+    }
+
+    /// 選択の数（Helix のマルチカーソル）
+    pub fn selection_count(&self) -> usize {
+        1 + self.extra.len()
+    }
+
+    /// ほかの選択を捨てる（マウスで選び直したときなど）
+    pub fn clear_extra(&mut self) {
+        self.extra.clear();
+    }
+
     /// ステータスバーに出す問いかけ（`:s///c` の確認中）
     pub fn prompt(&self) -> Option<String> {
         self.confirm.as_ref().map(|c| {
@@ -937,12 +983,20 @@ impl Vim {
                 Key::Backspace => {
                     if line.pop().is_none() {
                         self.cmdline = None;
+                        self.select_prompt = false;
                     }
                 }
-                Key::Esc => self.cmdline = None,
+                Key::Esc => {
+                    self.cmdline = None;
+                    self.select_prompt = false;
+                }
                 Key::Enter => {
                     let line = self.cmdline.take().unwrap_or_default();
-                    self.ex(line.trim(), t, cursor, &mut fx);
+                    if std::mem::take(&mut self.select_prompt) {
+                        self.hx_select_regex(&line, t, cursor, &mut fx);
+                    } else {
+                        self.ex(line.trim(), t, cursor, &mut fx);
+                    }
                 }
                 _ => {}
             }
@@ -952,7 +1006,8 @@ impl Vim {
             if self.helix && key == Key::Esc {
                 // Helix は挿入を終えてもカーソルを戻さない
                 self.mode = Mode::Normal;
-                self.insert_record = None;
+                let record = self.insert_record.take();
+                self.hx_finish_multi_insert(record, t, cursor, &mut fx);
                 self.anchor = *cursor;
                 return fx;
             }
