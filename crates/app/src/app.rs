@@ -3974,6 +3974,7 @@ impl App {
                 if !self.search_query.trim().is_empty() {
                     ui.weak(format!("{}件のノート", self.search_hits.len()));
                 }
+                let colors = self.theme.colors(self.cfg.dark);
                 ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
                     for hit in &self.search_hits {
                         let name = file_name(&hit.path);
@@ -3997,8 +3998,30 @@ impl App {
                             actions.push(Action::Open(hit.path.clone(), line));
                         }
                         for line in hit.lines.iter().take(5) {
-                            let text = RichText::new(&line.text).small().weak();
-                            let row = ui.add(egui::Button::new(text).frame(false));
+                            // 一致した語に背景色を付ける（長い行は、一致の前後だけを見せる）
+                            let (text, marks) = search_snippet(&line.text, &line.matches, 60);
+                            let size = ui.style().text_styles[&egui::TextStyle::Small].size;
+                            let weak = ui.visuals().weak_text_color();
+                            let strong = ui.visuals().strong_text_color();
+                            let mut job = egui::text::LayoutJob::default();
+                            let mut at = 0;
+                            let fmt = |color, background| egui::TextFormat {
+                                font_id: egui::FontId::proportional(size),
+                                color,
+                                background,
+                                ..Default::default()
+                            };
+                            for &(a, b) in &marks {
+                                job.append(
+                                    &text[at..a],
+                                    0.0,
+                                    fmt(weak, egui::Color32::TRANSPARENT),
+                                );
+                                job.append(&text[a..b], 0.0, fmt(strong, colors.find_bg));
+                                at = b;
+                            }
+                            job.append(&text[at..], 0.0, fmt(weak, egui::Color32::TRANSPARENT));
+                            let row = ui.add(egui::Button::new(job).frame(false));
                             if row.clicked() {
                                 actions.push(Action::Open(hit.path.clone(), Some(line.line)));
                             }
@@ -7210,6 +7233,38 @@ fn mention_job(ui: &egui::Ui, m: &Mention) -> egui::text::LayoutJob {
     job
 }
 
+/// 検索結果の1行: 長ければ最初の一致の前後 `max` 文字ほどを切り出し（切ったところは「…」）、
+/// 一致の位置（バイト範囲）を切り出した文字列での位置にして返す
+fn search_snippet(
+    text: &str,
+    matches: &[(usize, usize)],
+    max: usize,
+) -> (String, Vec<(usize, usize)>) {
+    let chars = text.chars().count();
+    if chars <= max {
+        return (text.to_string(), matches.to_vec());
+    }
+    // 最初の一致の少し前から始める
+    let first = matches.first().map_or(0, |m| text[..m.0].chars().count());
+    let start = first.saturating_sub(max / 4).min(chars - max);
+    let end = start + max;
+    let byte = |c: usize| text.char_indices().nth(c).map_or(text.len(), |(i, _)| i);
+    let (bs, be) = (byte(start), byte(end));
+    let head = if start > 0 { "…" } else { "" };
+    let tail = if end < chars { "…" } else { "" };
+    let out = format!("{head}{}{tail}", &text[bs..be]);
+    let shift = head.len() as isize - bs as isize;
+    let marks = matches
+        .iter()
+        .filter(|&&(a, b)| b > bs && a < be)
+        .map(|&(a, b)| {
+            let (a, b) = (a.max(bs), b.min(be));
+            ((a as isize + shift) as usize, (b as isize + shift) as usize)
+        })
+        .collect();
+    (out, marks)
+}
+
 /// ノーマルモードで、Vimのキーとして扱う入力。
 fn vim_keys(event: &egui::Event) -> Option<Vec<vim::Key>> {
     use egui::Event;
@@ -7617,5 +7672,19 @@ mod composer_tests {
         assert_eq!(suggested_name("- 買い物: 牛乳/卵 [[x]]"), "買い物 牛乳卵 x");
         assert_eq!(sanitize_name("  a#b^c?  "), "abc");
         assert_eq!(sanitize_name(&"長".repeat(80)).chars().count(), 50);
+    }
+
+    #[test]
+    fn search_snippets_keep_marks() {
+        // 短ければそのまま
+        let (t, m) = search_snippet("abc rust", &[(4, 8)], 60);
+        assert_eq!((t.as_str(), m), ("abc rust", vec![(4, 8)]));
+        // 長ければ、最初の一致の前後を切り出す
+        let text = format!("{}rust{}", "あ".repeat(100), "い".repeat(100));
+        let at = "あ".repeat(100).len();
+        let (t, m) = search_snippet(&text, &[(at, at + 4)], 20);
+        assert!(t.starts_with('…') && t.ends_with('…'));
+        assert_eq!(&t[m[0].0..m[0].1], "rust");
+        assert_eq!(t.chars().count(), 22);
     }
 }
