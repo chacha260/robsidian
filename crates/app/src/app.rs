@@ -3709,6 +3709,7 @@ impl App {
             }
             if self.cfg.vim {
                 let label = match &self.vim.cmdline {
+                    _ if self.vim.prompt().is_some() => self.vim.prompt().unwrap_or_default(),
                     Some(line) => format!(":{line}"),
                     None => {
                         let rec = self

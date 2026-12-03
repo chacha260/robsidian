@@ -147,6 +147,25 @@ pub struct Vim {
     jumps: Vec<usize>,
     jump_at: usize,
     block_insert: Option<BlockInsert>,
+    /// 矩形選択で `$` を押した（各行の終わりまで選ぶ）
+    block_eol: bool,
+    /// `:s///c` の確認中
+    confirm: Option<Confirm>,
+}
+
+/// `:s///c`: 一致を1つずつ見せて、置き換えるかを聞く
+struct Confirm {
+    re: regex::Regex,
+    replacement: String,
+    /// 行のすべての一致か（`g`）
+    all: bool,
+    /// 探している行と、その行の中の位置（バイト）
+    line: usize,
+    off: usize,
+    end_line: usize,
+    /// いま見せている一致（バイト範囲）
+    current: (usize, usize),
+    replaced: usize,
 }
 
 impl Default for Vim {
@@ -174,6 +193,8 @@ impl Default for Vim {
             jumps: Vec::new(),
             jump_at: 0,
             block_insert: None,
+            block_eol: false,
+            confirm: None,
         }
     }
 }
@@ -803,6 +824,11 @@ impl Vim {
     /// ビジュアルモードの選択範囲（バイト位置、終わりは含まない）。
     /// Helix風ではノーマルモードでも、起点と頭が違えば選択がある。
     pub fn selection(&self, t: &str, cursor: usize) -> Option<(usize, usize)> {
+        if let Some(c) = &self.confirm {
+            // `:s///c` で見せている一致
+            let (a, b) = (c.current.0.min(t.len()), c.current.1.min(t.len()));
+            return Some((a, b.max(next(t, a).min(t.len()))));
+        }
         if self.helix && self.mode != Mode::Insert {
             if self.anchor == cursor && self.mode == Mode::Normal {
                 return None;
@@ -821,6 +847,16 @@ impl Vim {
             }
             _ => None,
         }
+    }
+
+    /// ステータスバーに出す問いかけ（`:s///c` の確認中）
+    pub fn prompt(&self) -> Option<String> {
+        self.confirm.as_ref().map(|c| {
+            format!(
+                "置き換えますか？ y:はい n:いいえ a:残りすべて l:これで終わり q:やめる（{}件置き換え済み）",
+                c.replaced
+            )
+        })
     }
 
     /// 記録中のマクロのレジスタ
@@ -891,6 +927,10 @@ impl Vim {
     fn handle_inner(&mut self, t: &mut String, cursor: &mut usize, key: Key) -> Effects {
         let mut fx = Effects::default();
         *cursor = (*cursor).min(t.len());
+        if self.confirm.is_some() {
+            self.confirm_key(t, cursor, key, &mut fx);
+            return fx;
+        }
         if let Some(line) = self.cmdline.as_mut() {
             match key {
                 Key::Char(c) => line.push(c),
@@ -995,7 +1035,7 @@ impl Vim {
                 None => return fx,
                 Some(&Key::Char(r)) => {
                     self.keys.clear();
-                    if r.is_ascii_alphanumeric() || matches!(r, '"' | '_' | '+' | '*') {
+                    if r.is_ascii_alphanumeric() || matches!(r, '"' | '_' | '+' | '*' | '-') {
                         self.pending_register = Some(r);
                     }
                     return fx;
@@ -1021,6 +1061,13 @@ impl Vim {
                 [Key::Char(c @ ('I' | 'A'))] => {
                     self.keys.clear();
                     self.block_insert_start(t, cursor, c == 'A');
+                    return fx;
+                }
+                [Key::Char('$')] => {
+                    // 各行の終わりまで選ぶ（短い行も長い行も）
+                    self.keys.clear();
+                    self.block_eol = true;
+                    *cursor = prev(t, line_end(t, *cursor)).max(line_start(t, *cursor));
                     return fx;
                 }
                 [Key::Char('r')] => return fx,
@@ -1114,6 +1161,7 @@ impl Vim {
 
     /// ビジュアルモードを抜ける（`'<` `'>` に選択の範囲を覚える）
     fn leave_visual(&mut self, t: &str, cursor: usize) {
+        self.block_eol = false;
         let (a, b) = (self.anchor.min(cursor), self.anchor.max(cursor));
         self.marks.insert('<', a.min(t.len()));
         self.marks.insert('>', b.min(t.len()));
@@ -1137,7 +1185,12 @@ impl Vim {
         (l0..=l1)
             .map(|l| {
                 let ls = nth_line(t, l);
-                (col_byte(t, ls, c0), col_byte(t, ls, c1 + 1))
+                let end = if self.block_eol {
+                    line_end(t, ls)
+                } else {
+                    col_byte(t, ls, c1 + 1)
+                };
+                (col_byte(t, ls, c0), end.max(col_byte(t, ls, c0)))
             })
             .collect()
     }
@@ -1205,7 +1258,19 @@ impl Vim {
     /// 矩形選択の `I`（左の列の前）/ `A`（右の列の後ろ）。最初の行で入力し、Esc で残りの行にも入れる
     fn block_insert_start(&mut self, t: &mut String, cursor: &mut usize, append: bool) {
         let (l0, l1, c0, c1) = self.block_rect(t, *cursor);
+        let eol = self.block_eol && append;
         self.leave_visual(t, *cursor);
+        if eol {
+            // `$` で選んでからの `A`: 各行の終わりに入れる
+            *cursor = line_end(t, nth_line(t, l0));
+            self.enter_insert(t, *cursor);
+            self.block_insert = (l1 > l0).then_some(BlockInsert {
+                lines: (l0 + 1, l1),
+                col: usize::MAX,
+                pad: false,
+            });
+            return;
+        }
         let col = if append { c1 + 1 } else { c0 };
         let ls = nth_line(t, l0);
         let len = t[ls..line_end(t, ls)].chars().count();
@@ -1326,6 +1391,10 @@ impl Vim {
                             for l in b.lines.0..=b.lines.1.min(line_count(t) - 1) {
                                 let ls = nth_line(t, l);
                                 let le = line_end(t, ls);
+                                if b.col == usize::MAX {
+                                    t.insert_str(le, &typed);
+                                    continue;
+                                }
                                 let len = t[ls..le].chars().count();
                                 if len < b.col {
                                     if !b.pad {
@@ -1534,6 +1603,14 @@ impl Vim {
         let visual = self.mode.is_visual();
         match action {
             Action::Move(m) => {
+                if self.mode == Mode::VisualBlock
+                    && !matches!(
+                        m,
+                        Motion::Up | Motion::Down | Motion::HalfDown | Motion::HalfUp
+                    )
+                {
+                    self.block_eol = false;
+                }
                 let jump = matches!(
                     m,
                     Motion::Top
@@ -1929,6 +2006,20 @@ impl Vim {
         if is_yank && matches!(target, None | Some('"' | '+' | '*')) {
             self.registers.insert('0', reg.clone());
         }
+        // 消したもの: 1行以上なら "1 に入れて "1〜"8 を "2〜"9 にずらす。行の一部なら "-
+        if !is_yank && matches!(target, None | Some('"' | '+' | '*')) {
+            if reg.linewise || reg.block || reg.text.contains('\n') {
+                for d in (1..9).rev() {
+                    let from = char::from(b'0' + d);
+                    if let Some(r) = self.registers.remove(&from) {
+                        self.registers.insert(char::from(b'0' + d + 1), r);
+                    }
+                }
+                self.registers.insert('1', reg.clone());
+            } else {
+                self.registers.insert('-', reg.clone());
+            }
+        }
         fx.yank = Some(reg.text.clone());
         self.register = reg;
     }
@@ -2057,6 +2148,30 @@ impl Vim {
                         return;
                     }
                 }
+                // :g/パターン/コマンド（:g! と :v は一致しない行）
+                let global = rest
+                    .strip_prefix("global!")
+                    .or_else(|| rest.strip_prefix("g!"))
+                    .or_else(|| rest.strip_prefix('v'))
+                    .map(|a| (a, true))
+                    .or_else(|| {
+                        rest.strip_prefix("global")
+                            .or_else(|| rest.strip_prefix('g'))
+                            .map(|a| (a, false))
+                    })
+                    .filter(|(a, _)| {
+                        a.chars()
+                            .next()
+                            .is_some_and(|d| !d.is_alphanumeric() && d != ' ')
+                    });
+                if let Some((args, invert)) = global {
+                    let range = range.unwrap_or((0, line_count(t) - 1));
+                    match self.global(range, args, invert, t, cursor) {
+                        Ok(changed) => fx.changed = changed,
+                        Err(message) => fx.cmd = Some(Cmd::Message(message)),
+                    }
+                    return;
+                }
                 let sub = rest
                     .strip_prefix("substitute")
                     .or_else(|| rest.strip_prefix('s'))
@@ -2071,7 +2186,8 @@ impl Vim {
                         let range = range.unwrap_or((cur, cur));
                         match self.substitute(range, args, t, cursor) {
                             Ok(()) => {
-                                fx.changed = true;
+                                // 確認しながら置き換えるときは、まだ何も変えていない
+                                fx.changed = self.confirm.is_none();
                                 return;
                             }
                             Err(message) => Cmd::Message(message),
@@ -2172,6 +2288,24 @@ impl Vim {
             .build()
             .map_err(|e| format!("パターンが正しくありません: {e}"))?;
         let all = flags.contains('g');
+        if flags.contains('c') {
+            let mut c = Confirm {
+                re,
+                replacement,
+                all,
+                line: l0,
+                off: 0,
+                end_line: l1,
+                current: (0, 0),
+                replaced: 0,
+            };
+            if !c.find_next(t) {
+                return Err(format!("見つかりません: {pat}"));
+            }
+            *cursor = c.current.0;
+            self.confirm = Some(c);
+            return Ok(());
+        }
         let start = nth_line(t, l0);
         let end = line_end(t, nth_line(t, l1));
         let mut out = String::with_capacity(end - start);
@@ -2198,6 +2332,194 @@ impl Vim {
         t.replace_range(start..end, &out);
         *cursor = first_nonblank(t, nth_line(t, last + grown));
         Ok(())
+    }
+}
+
+impl Vim {
+    /// `:g/パターン/コマンド`。コマンドは `d`（行を消す）と `s/…/…/`（置き換え）。
+    /// `invert` なら一致しない行に対して行う。何か変えたら true
+    fn global(
+        &mut self,
+        (l0, l1): (usize, usize),
+        args: &str,
+        invert: bool,
+        t: &mut String,
+        cursor: &mut usize,
+    ) -> Result<bool, String> {
+        let delim = args.chars().next().ok_or("パターンがありません")?;
+        let parts = split_unescaped(&args[delim.len_utf8()..], delim);
+        let pat = parts
+            .first()
+            .filter(|p| !p.is_empty())
+            .ok_or("パターンがありません")?;
+        // コマンドは、パターンを閉じる区切りの後ろすべて（s/a/b/ の / も含めて）
+        let body = &args[delim.len_utf8()..];
+        let mut close = None;
+        let mut escaped = false;
+        for (i, ch) in body.char_indices() {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == delim {
+                close = Some(i + ch.len_utf8());
+                break;
+            }
+        }
+        let command = close.map_or("", |i| body[i..].trim());
+        let re = regex::Regex::new(&pat.replace("\\<", "\\b").replace("\\>", "\\b"))
+            .map_err(|e| format!("パターンが正しくありません: {e}"))?;
+        let lines: Vec<usize> = (l0..=l1.min(line_count(t) - 1))
+            .filter(|&l| {
+                let ls = nth_line(t, l);
+                re.is_match(&t[ls..line_end(t, ls)]) != invert
+            })
+            .collect();
+        let Some(&first) = lines.first() else {
+            return Err(format!("見つかりません: {pat}"));
+        };
+        if command.is_empty() {
+            return Err(":g のコマンドがありません（d か s/…/…/）".into());
+        }
+        if command == "d" || command == "delete" {
+            // 下の行から消す（行番号がずれないように）。消した行はレジスタに入れる
+            let mut removed = Vec::new();
+            for &l in lines.iter().rev() {
+                let ls = nth_line(t, l);
+                let le = line_end(t, ls);
+                removed.push(t[ls..le].to_string());
+                let (s, e) = linewise_range(t, ls, le);
+                t.replace_range(s..e, "");
+            }
+            removed.reverse();
+            let mut fx = Effects::default();
+            self.yank_text(&removed.join("\n"), true, false, &mut fx);
+            *cursor = first_nonblank(t, nth_line(t, first.min(line_count(t) - 1)));
+            return Ok(true);
+        }
+        let sub = command
+            .strip_prefix("substitute")
+            .or_else(|| command.strip_prefix('s'))
+            .filter(|a| !a.is_empty())
+            .ok_or_else(|| format!(":g のコマンドは d と s だけです: {command}"))?;
+        let flags = sub
+            .chars()
+            .next()
+            .and_then(|d| split_unescaped(&sub[d.len_utf8()..], d).get(2).cloned())
+            .unwrap_or_default();
+        if flags.contains('c') {
+            return Err(":g の中では、確認しながらの置き換え（c）はできません".into());
+        }
+        let mut changed = false;
+        for &l in lines.iter().rev() {
+            if self.substitute((l, l), sub, t, cursor).is_ok() {
+                changed = true;
+            }
+        }
+        Ok(changed)
+    }
+
+    /// `:s///c` の確認中のキー
+    fn confirm_key(&mut self, t: &mut String, cursor: &mut usize, key: Key, fx: &mut Effects) {
+        let Some(mut c) = self.confirm.take() else {
+            return;
+        };
+        let answer = match key {
+            Key::Char(ch) => ch,
+            Key::Esc => 'q',
+            _ => {
+                self.confirm = Some(c);
+                return;
+            }
+        };
+        let done = match answer {
+            'y' | 'l' => {
+                fx.changed |= c.replace_current(t);
+                answer == 'l' || !c.find_next(t)
+            }
+            'n' => {
+                c.skip_current(t);
+                !c.find_next(t)
+            }
+            'a' => {
+                loop {
+                    fx.changed |= c.replace_current(t);
+                    if !c.find_next(t) {
+                        break;
+                    }
+                }
+                true
+            }
+            'q' => true,
+            _ => false,
+        };
+        if done {
+            *cursor = clamp_normal(t, c.current.0.min(t.len()));
+            fx.cmd = Some(Cmd::Message(format!("{}件置き換えました", c.replaced)));
+        } else {
+            *cursor = c.current.0;
+            self.confirm = Some(c);
+        }
+    }
+}
+
+impl Confirm {
+    /// 次の一致を探して `current` にする。無ければ false
+    fn find_next(&mut self, t: &str) -> bool {
+        while self.line <= self.end_line.min(line_count(t) - 1) {
+            let ls = nth_line(t, self.line);
+            let text = &t[ls..line_end(t, ls)];
+            if self.off <= text.len() {
+                if let Some(m) = self.re.find_at(text, self.off) {
+                    self.current = (ls + m.start(), ls + m.end());
+                    return true;
+                }
+            }
+            self.line += 1;
+            self.off = 0;
+        }
+        false
+    }
+
+    /// いまの一致を置き換えて、続きの位置に進む
+    fn replace_current(&mut self, t: &mut String) -> bool {
+        let ls = nth_line(t, self.line);
+        let text = t[ls..line_end(t, ls)].to_string();
+        let Some(caps) = self.re.captures_at(&text, self.current.0 - ls) else {
+            return false;
+        };
+        let m = caps.get(0).expect("全体の一致はある");
+        let mut dst = String::new();
+        caps.expand(&self.replacement, &mut dst);
+        t.replace_range(ls + m.start()..ls + m.end(), &dst);
+        self.replaced += 1;
+        // 置き換えで行が増えたら、その分も進める
+        let added = dst.matches('\n').count();
+        self.end_line += added;
+        if self.all && added == 0 {
+            let off = m.start() + dst.len();
+            self.off = if m.start() == m.end() {
+                next(&t[ls..], off)
+            } else {
+                off
+            };
+        } else {
+            self.line += 1 + added;
+            self.off = 0;
+        }
+        true
+    }
+
+    /// いまの一致を飛ばす
+    fn skip_current(&mut self, t: &str) {
+        let ls = nth_line(t, self.line);
+        if self.all {
+            let (a, b) = (self.current.0 - ls, self.current.1 - ls);
+            self.off = if a == b { next(&t[ls..], b) } else { b };
+        } else {
+            self.line += 1;
+            self.off = 0;
+        }
     }
 }
 
@@ -2510,6 +2832,72 @@ mod tests {
         // 見つからなければ知らせる
         let (_, fx) = feed(&mut Vim::default(), "|abc", ":s/z/y/<cr>");
         assert!(matches!(fx.last().unwrap().cmd, Some(Cmd::Message(_))));
+    }
+
+    #[test]
+    fn numbered_registers() {
+        // 行を消すと "1 に入り、前のものは "2 にずれる
+        assert_eq!(t("|a\nb\nc", "dddd\"2p"), "c\n|a");
+        assert_eq!(t("|a\nb\nc", "dddd\"1p"), "c\n|b");
+        // 行の一部を消すと "- に入る（"1 は変わらない）
+        assert_eq!(t("|a\nxy z", "ddxx\"-P"), "|y z");
+        assert_eq!(t("|a\nxy z", "ddx\"1p"), "y z\n|a");
+    }
+
+    #[test]
+    fn global_command() {
+        assert_eq!(t("|a1\nb\na2\nc", ":g/a/d<cr>"), "|b\nc");
+        assert_eq!(t("|a1\nb\na2\nc", ":v/a/d<cr>"), "a1\n|a2");
+        assert_eq!(t("|a1\nb\na2\nc", ":g!/a/d<cr>"), "a1\n|a2");
+        assert_eq!(
+            t("|- x\ny\n- z", ":g/^- /s/^- /* /<cr>").replace('|', ""),
+            "* x\ny\n* z"
+        );
+        // 範囲を付けられる
+        assert_eq!(t("|a\na\na", ":2,3g/a/d<cr>"), "|a");
+        let (_, fx) = feed(&mut Vim::default(), "|abc", ":g/z/d<cr>");
+        assert!(matches!(fx.last().unwrap().cmd, Some(Cmd::Message(_))));
+        // 消した行はレジスタに入る
+        assert_eq!(t("|a1\nb\na2", ":g/a/d<cr>p"), "b\n|a1\na2");
+    }
+
+    #[test]
+    fn confirm_substitute() {
+        // y で置き換え、n で飛ばす
+        assert_eq!(t("|a a a", ":s/a/b/gc<cr>yny").replace('|', ""), "b a b");
+        // a で残りすべて
+        assert_eq!(t("|a\na\na", ":%s/a/b/c<cr>na").replace('|', ""), "a\nb\nb");
+        // q でやめる（それまでの置き換えは残る）
+        assert_eq!(t("|a a", ":s/a/b/gc<cr>yq").replace('|', ""), "b a");
+        // l はこれで終わり
+        assert_eq!(t("|a a", ":s/a/b/gc<cr>l").replace('|', ""), "b a");
+        // 確認中は一致を選択として見せる
+        let mut vim = Vim::default();
+        let (out, _) = feed(&mut vim, "|xx ab", ":s/ab/z/c<cr>");
+        assert!(vim.prompt().is_some());
+        let text = out.replace('|', "");
+        assert_eq!(vim.selection(&text, 3), Some((3, 5)));
+        // グループも使える
+        assert_eq!(
+            t("|k=1 k=2", ":s/(\\w)=(\\d)/\\2=\\1/gc<cr>yy").replace('|', ""),
+            "1=k 2=k"
+        );
+    }
+
+    #[test]
+    fn visual_block_to_line_end() {
+        // $ で各行の終わりまで
+        assert_eq!(t("|ab\nabcd\nx", "<c-v>j$d"), "|\n\nx");
+        let (_, vim) = run("|ab\nabcd", "<c-v>j$");
+        assert_eq!(vim.block_ranges("ab\nabcd", 6), vec![(0, 2), (3, 7)]);
+        // $ のあとの A は各行の終わりに入れる
+        assert_eq!(
+            t("|ab\nabcd", "<c-v>j$A;<esc>").replace('|', ""),
+            "ab;\nabcd;"
+        );
+        // 横に動くと $ は解ける
+        let (_, vim) = run("|ab\nabcd", "<c-v>j$h");
+        assert_eq!(vim.block_ranges("ab\nabcd", 5), vec![(0, 2), (3, 6)]);
     }
 
     #[test]
