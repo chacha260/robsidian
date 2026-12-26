@@ -412,13 +412,8 @@ struct Tab {
     select: Option<std::ops::Range<usize>>,
     /// 最後に確認したカーソル位置（バイト）
     cursor: usize,
-    layout_key: Option<LayoutKey>,
-    /// ブロックごとの組版（変わったブロックだけ組み直す）と、それを組んだときの設定
-    /// （文字サイズ・テーマ・ライブ表示か・幅・テーマの版）
-    blocks: editor::BlockCache,
-    blocks_key: Option<(f32, bool, bool, u32, u64)>,
-    /// 画像の読み込み待ちなどで、次の描画で組版をやり直す必要がある
-    layout_stale: bool,
+    /// ペインごとの組版（同じノートを出したペインの間で、幅やカーソルの違う組版を取り合わないように）
+    layouts: HashMap<usize, PaneLayout>,
     preview: Option<(u64, u64, String)>,
     outline: Option<(u64, Vec<Heading>)>,
     /// 文字数・単語数（本文の版ごとに数え直す）
@@ -431,7 +426,24 @@ struct Tab {
     plugin_edit: Option<u64>,
 }
 
+/// 1つのペインでの、エディタの組版
+#[derive(Default)]
+struct PaneLayout {
+    key: Option<LayoutKey>,
+    /// ブロックごとの組版（変わったブロックだけ組み直す）と、それを組んだときの設定
+    /// （文字サイズ・テーマ・ライブ表示か・幅・テーマの版）
+    blocks: editor::BlockCache,
+    blocks_key: Option<(f32, bool, bool, u32, u64)>,
+    /// 画像の読み込み待ちなどで、次の描画で組版をやり直す必要がある
+    stale: bool,
+}
+
 impl Tab {
+    /// すべてのペインの組版を、次の描画でやり直す
+    fn relayout(&mut self) {
+        self.layouts.values_mut().for_each(|l| l.stale = true);
+    }
+
     fn new(path: String, text: String) -> Self {
         Self {
             path,
@@ -446,10 +458,7 @@ impl Tab {
             place_cursor: None,
             select: None,
             cursor: 0,
-            blocks: editor::BlockCache::default(),
-            blocks_key: None,
-            layout_key: None,
-            layout_stale: false,
+            layouts: HashMap::new(),
             preview: None,
             outline: None,
             counts: std::cell::Cell::new(None),
@@ -1826,10 +1835,14 @@ impl App {
         if (commit > 0 || fetch > 0) && self.git.repo {
             let typing = self.tabs.iter().any(|t| t.typing());
             if !typing {
-                if commit > 0 && self.tabs.iter().any(|t| t.dirty) && self.git.busy().is_none() {
+                // 保存するのは、コミットする時だけ（ふだんは自動保存に任せる）
+                let unsaved = self.tabs.iter().any(|t| t.dirty);
+                if self.git.commit_due(commit, unsaved) {
                     self.save_all();
+                    self.git.auto_commit(&root, ctx);
                 }
-                self.git.auto(&root, commit, fetch, ctx);
+                self.git.auto_fetch(&root, fetch, ctx);
+                self.git.wake_for_auto(commit, fetch, ctx);
             }
         }
     }
@@ -2999,7 +3012,7 @@ impl App {
         // プレビューとエディタの組版をやり直す
         self.generation += 1;
         for tab in &mut self.tabs {
-            tab.layout_stale = true;
+            tab.relayout();
             tab.preview = None;
         }
         if !f.bases {
@@ -3175,6 +3188,11 @@ impl App {
         let open: Vec<String> = self.tabs.iter().map(|t| t.path.clone()).collect();
         let active = self.tabs.get(self.active).map(|t| t.path.clone());
         self.panes.sync(&open, active.as_deref());
+        // もう出していないペインの組版を捨てる
+        for tab in &mut self.tabs {
+            let (panes, path) = (&self.panes, &tab.path);
+            tab.layouts.retain(|&id, _| panes.contains(id, path));
+        }
     }
 
     /// そのペインに移る（表示中のタブをアクティブにする）
@@ -5161,15 +5179,19 @@ impl App {
         let key: LayoutKey = (size, cfg.dark, live, cursor, max_width as u32, marks_key);
         // カーソルと検索の一致のほかが変わったら、ブロックごとの組版も捨てる
         let blocks_key = (size, cfg.dark, live, max_width as u32, theme.generation);
-        if tab.blocks_key != Some(blocks_key) || tab.layout_stale {
-            tab.blocks_key = Some(blocks_key);
-            tab.blocks.clear();
+        let pane = PANE.with(std::cell::Cell::get);
+        let layout = tab.layouts.entry(pane).or_default();
+        let stale = std::mem::take(&mut layout.stale);
+        if layout.blocks_key != Some(blocks_key) || stale {
+            layout.blocks_key = Some(blocks_key);
+            layout.blocks.clear();
         }
-        if tab.layout_key != Some(key) || tab.layout_stale {
-            tab.layout_key = Some(key);
-            tab.blocks.invalidate();
+        if layout.key != Some(key) || stale {
+            layout.key = Some(key);
+            layout.blocks.invalidate();
         }
-        let Tab { text, blocks, .. } = tab;
+        let Tab { text, layouts, .. } = tab;
+        let blocks = &mut layouts.entry(pane).or_default().blocks;
         let mut layouter = |ui: &egui::Ui, buf: &dyn egui::TextBuffer, wrap_width: f32| {
             let _t = crate::profile::span("editor.layouter");
             if blocks.needs(buf.as_str()) {
@@ -5301,8 +5323,8 @@ impl App {
                 .unwrap_or(0);
             replace_text_undoable(&ctx, tab, new, cursor..cursor);
         }
-        tab.layout_stale = pending.get();
-        if tab.layout_stale {
+        if pending.get() {
+            tab.layouts.entry(pane).or_default().stale = true;
             ctx.request_repaint_after(Duration::from_millis(50));
         }
         if live && response_focus(&output) && span(output.cursor_range) != cursor {
@@ -5321,8 +5343,10 @@ impl App {
         let mut behind = Vec::new();
         let mut toggle = None;
         let mut fold_toggle = None;
+        let mut relayout = false;
         let _deco_t = crate::profile::span("editor.paint_decos");
-        for deco in tab.blocks.decos() {
+        let decos = tab.layouts.get(&pane).map_or(&[][..], |l| l.blocks.decos());
+        for deco in decos {
             let (a, b) = (row(deco.chars.start), row(deco.chars.end));
             if b.bottom() < clip.top() || a.top() > clip.bottom() {
                 continue;
@@ -5671,7 +5695,7 @@ impl App {
                     let used = (child.min_rect().height() + 16.0).min(EMBED_MAX);
                     if (used - reserved).abs() > 1.0 {
                         embed_heights.insert(key, used);
-                        tab.layout_stale = true;
+                        relayout = true;
                         ctx.request_repaint();
                     }
                 }
@@ -5721,7 +5745,7 @@ impl App {
                     let used = (child.min_rect().height() + 16.0).min(EMBED_MAX);
                     if (used - reserved).abs() > 1.0 {
                         query_heights.insert(key, used);
-                        tab.layout_stale = true;
+                        relayout = true;
                         ctx.request_repaint();
                     }
                 }
@@ -5772,8 +5796,11 @@ impl App {
         painter.set(background, egui::Shape::Vec(behind));
         if let Some((line, open)) = fold_toggle {
             callout_folds.insert((tab.path.clone(), line), open);
-            tab.layout_stale = true;
+            relayout = true;
             ctx.request_repaint();
+        }
+        if relayout {
+            tab.relayout();
         }
 
         if block_cursor && output.response.response.has_focus() {

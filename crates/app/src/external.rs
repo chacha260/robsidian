@@ -366,65 +366,47 @@ impl GitState {
         }
     }
 
-    /// 自動のコミットと fetch の時刻か。時刻なら、その操作を始める（呼ぶ側で保存を済ませておく）。
-    /// コミットは変更があるときだけ。始めたら、その種類（"commit" / "fetch"）を返す
-    pub fn auto(
-        &mut self,
-        root: &Path,
-        commit_mins: u32,
-        fetch_mins: u32,
-        ctx: &egui::Context,
-    ) -> Option<&'static str> {
-        if !self.repo || self.busy.is_some() {
-            return None;
+    /// 自動でコミットする時刻か（`dirty` は、変更があるか）。true なら、呼ぶ側で編集中の内容を保存してから
+    /// `auto_commit` を呼ぶ。時刻が来ても変更が無ければ、数え直す
+    pub fn commit_due(&mut self, mins: u32, unsaved: bool) -> bool {
+        if !self.repo || self.busy.is_some() || !due(&mut self.auto_commit_at, mins, Instant::now())
+        {
+            return false;
         }
-        let now = Instant::now();
-        let due = |at: &mut Option<Instant>, mins: u32| {
-            if mins == 0 {
-                *at = None;
-                return false;
-            }
-            let start = *at.get_or_insert(now);
-            now.duration_since(start) >= Duration::from_secs(u64::from(mins) * 60)
-        };
-        if due(&mut self.auto_commit_at, commit_mins) && self.changes.is_some_and(|n| n > 0) {
-            self.auto_commit_at = Some(now);
-            let message = format!(
-                "自動スナップショット {}",
-                chrono::Local::now().format("%Y-%m-%d %H:%M")
-            );
-            self.start("自動コミット中…", true, root, ctx, move |root| {
-                Ok(match git::snapshot(&root, &message)? {
-                    Some(hash) => format!("コミットしました: {hash}"),
-                    None => String::new(),
-                })
-            });
-            return Some("commit");
-        }
-        if due(&mut self.auto_fetch_at, fetch_mins) {
-            self.auto_fetch_at = Some(now);
+        unsaved || self.changes.is_some_and(|n| n > 0)
+    }
+
+    pub fn auto_commit(&mut self, root: &Path, ctx: &egui::Context) {
+        let message = format!(
+            "自動スナップショット {}",
+            chrono::Local::now().format("%Y-%m-%d %H:%M")
+        );
+        self.start("自動コミット中…", true, root, ctx, move |root| {
+            git::snapshot(&root, &message).map(|_| String::new())
+        });
+    }
+
+    /// 時刻なら、リモートの情報を取ってくる
+    pub fn auto_fetch(&mut self, root: &Path, mins: u32, ctx: &egui::Context) {
+        if self.repo && self.busy.is_none() && due(&mut self.auto_fetch_at, mins, Instant::now()) {
             self.start("リモートを確認中…", true, root, ctx, |root| {
                 git::fetch(&root).map(|_| String::new())
             });
-            return Some("fetch");
         }
-        // 次の時刻に起こしてもらう
-        let next = [
+    }
+
+    /// 次に自動の操作をする時刻に、描き直してもらう
+    pub fn wake_for_auto(&self, commit_mins: u32, fetch_mins: u32, ctx: &egui::Context) {
+        let wait = [
             (self.auto_commit_at, commit_mins),
             (self.auto_fetch_at, fetch_mins),
         ]
         .into_iter()
-        .filter_map(|(at, mins)| {
-            let at = at?;
-            (mins > 0).then(|| {
-                Duration::from_secs(u64::from(mins) * 60).saturating_sub(now.duration_since(at))
-            })
-        })
+        .filter_map(|(at, mins)| Some(minutes(mins).saturating_sub(at?.elapsed())))
         .min();
-        if let Some(wait) = next {
+        if let Some(wait) = wait {
             ctx.request_repaint_after(wait.max(Duration::from_secs(1)));
         }
-        None
     }
 
     pub fn commit(&mut self, root: &Path, message: String, ctx: &egui::Context) {
@@ -445,6 +427,24 @@ impl GitState {
     pub fn push(&mut self, root: &Path, ctx: &egui::Context) {
         self.start("送信中…", false, root, ctx, |root| git::push(&root));
     }
+}
+
+fn minutes(n: u32) -> Duration {
+    Duration::from_secs(u64::from(n) * 60)
+}
+
+/// 前に `at` で数え始めてから `mins` 分たったか。たっていれば、今から数え直す。0 分なら、いつも false
+fn due(at: &mut Option<Instant>, mins: u32, now: Instant) -> bool {
+    if mins == 0 {
+        *at = None;
+        return false;
+    }
+    let start = *at.get_or_insert(now);
+    if now.duration_since(start) < minutes(mins) {
+        return false;
+    }
+    *at = Some(now);
+    true
 }
 
 fn spawn<T: Send + 'static>(
@@ -473,6 +473,42 @@ pub fn snapshot_message() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn auto_timer_restarts_when_due() {
+        let start = Instant::now();
+        let mut at = None;
+        assert!(!due(&mut at, 5, start)); // 数え始める
+        assert!(!due(&mut at, 5, start + Duration::from_secs(299)));
+        assert!(due(&mut at, 5, start + Duration::from_secs(300)));
+        // 何もしなくても数え直す（すぐ後にまた時刻にならない）
+        assert!(!due(&mut at, 5, start + Duration::from_secs(301)));
+        assert!(due(&mut at, 5, start + Duration::from_secs(600)));
+        // 0 は自動ではしない
+        assert!(!due(&mut at, 0, start + Duration::from_secs(9999)));
+        assert!(at.is_none());
+    }
+
+    #[test]
+    fn auto_commit_only_with_changes() {
+        let mut g = GitState {
+            repo: true,
+            changes: Some(0),
+            ..GitState::default()
+        };
+        let past = || Instant::now().checked_sub(Duration::from_secs(61));
+        if past().is_none() {
+            return; // 起動してすぐの機械では、過去の時刻を作れない
+        }
+        g.auto_commit_at = past();
+        assert!(!g.commit_due(1, false));
+        g.auto_commit_at = past();
+        assert!(g.commit_due(1, true));
+        g.changes = Some(2);
+        g.auto_commit_at = past();
+        assert!(g.commit_due(1, false));
+        assert!(!g.commit_due(1, false));
+    }
 
     #[test]
     fn parses_key_specs() {

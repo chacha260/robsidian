@@ -85,7 +85,16 @@ pub fn changes(root: &Path) -> Result<Vec<String>> {
 
 /// vault以下の変更をすべてコミットする。変更が無ければ `None`、あれば短いコミットID。
 pub fn snapshot(root: &Path, message: &str) -> Result<Option<String>> {
-    run(git(root).args(["add", "-A", "--", "."]).args(EXCLUDES))?;
+    // .gitignore で無視しているものを「外す」と書くと git add が失敗するので、書かない
+    let ignored = |spec: &str| {
+        git(root)
+            .args(["check-ignore", "-q", "--"])
+            .arg(spec.trim_start_matches(":(exclude)"))
+            .status()
+            .is_ok_and(|s| s.success())
+    };
+    let excludes = EXCLUDES.iter().filter(|s| !ignored(s));
+    run(git(root).args(["add", "-A", "--", "."]).args(excludes))?;
     // vault以下でステージされたものがあるか
     let staged = git(root)
         .args(["diff", "--cached", "--quiet", "--", "."])
@@ -172,8 +181,8 @@ pub fn fetch(root: &Path) -> Result<Option<Upstream>> {
     }
     let out = git(root)
         .args(["fetch", "--quiet"])
-        // 認証を聞いてこないようにする（自動で動くので、聞かれても答えられない）
-        .env("GIT_TERMINAL_PROMPT", "0")
+        // 自動で動くので、何か聞かれても答えられない（GIT_TERMINAL_PROMPT は `git` で切ってある）
+        .stdin(std::process::Stdio::null())
         .output()
         .context("git を実行できません")?;
     if !out.status.success() {
@@ -404,6 +413,33 @@ mod tests {
         );
         let err = push(&a).unwrap_err().to_string();
         assert!(err.contains("先に取り込んで"), "{err}");
+    }
+
+    #[test]
+    fn snapshot_when_robsidian_is_ignored() {
+        if Command::new("git").arg("--version").output().is_err() {
+            return;
+        }
+        for ignore in [
+            ".robsidian\n",
+            ".robsidian/\n",
+            ".robsidian/workspace.json\n",
+        ] {
+            let dir = repo();
+            let root = dir.path();
+            fs::create_dir_all(root.join(".robsidian/history")).unwrap();
+            fs::write(root.join(".robsidian/history/x"), "h").unwrap();
+            fs::write(root.join(".robsidian/workspace.json"), "{}").unwrap();
+            fs::write(root.join(".gitignore"), ignore).unwrap();
+            fs::write(root.join("a.md"), "a").unwrap();
+            assert!(snapshot(root, "first").unwrap().is_some(), "{ignore}");
+            let out = git(root).args(["ls-files"]).output().unwrap();
+            assert_eq!(
+                String::from_utf8_lossy(&out.stdout),
+                ".gitignore\na.md\n",
+                "{ignore}"
+            );
+        }
     }
 
     #[test]

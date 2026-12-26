@@ -34,6 +34,7 @@ use eframe::egui;
 use std::path::PathBuf;
 
 fn main() -> eframe::Result {
+    robsidian_core::usercmd::run_in_own_group();
     let vault = std::env::args_os().nth(1).map(PathBuf::from);
     let viewport = egui::ViewportBuilder::default()
         .with_title("Robsidian")
