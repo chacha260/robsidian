@@ -16,6 +16,27 @@ pub struct LineHit {
     /// 0始まりの行番号
     pub line: usize,
     pub text: String,
+    /// `text` の中で、検索語に一致したところ（バイト範囲。位置の順で、重ならない）
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub matches: Vec<(usize, usize)>,
+}
+
+/// `text` の中で、どれかの正規表現に一致したところ（位置の順。重なったものはつなげる）
+fn match_ranges(text: &str, terms: &[Regex]) -> Vec<(usize, usize)> {
+    let mut ranges: Vec<(usize, usize)> = terms
+        .iter()
+        .flat_map(|re| re.find_iter(text).map(|m| (m.start(), m.end())))
+        .filter(|(a, b)| b > a)
+        .collect();
+    ranges.sort_unstable();
+    let mut out: Vec<(usize, usize)> = Vec::new();
+    for (a, b) in ranges {
+        match out.last_mut() {
+            Some(last) if a <= last.1 => last.1 = last.1.max(b),
+            _ => out.push((a, b)),
+        }
+    }
+    out
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -429,9 +450,11 @@ pub fn run_query(vault: &Vault, query: &str, today: NaiveDate) -> QueryResult {
             if !q.terms.is_empty() {
                 for (i, line) in note.text.lines().enumerate() {
                     if q.terms.iter().any(|re| re.is_match(line)) {
+                        let text = line.trim().to_string();
                         lines.push(LineHit {
                             line: i,
-                            text: line.trim().to_string(),
+                            matches: match_ranges(&text, &q.terms),
+                            text,
                         });
                         if lines.len() >= MAX_LINES_PER_NOTE {
                             break;
@@ -476,6 +499,7 @@ pub fn search(vault: &Vault, query: &str, limit: usize) -> Vec<NoteHit> {
                 let line = LineHit {
                     line: t.task.line,
                     text: vault.line(&t.path, t.task.line).to_string(),
+                    matches: Vec::new(),
                 };
                 match out.iter_mut().find(|h| h.path == t.path) {
                     Some(h) => h.lines.push(line),
@@ -618,5 +642,29 @@ mod tests {
         assert_eq!(search(&v, "tag:lang", 10)[0].path, "Rust メモ.md");
         assert_eq!(search(&v, "path:daily", 10).len(), 1);
         assert!(search(&v, "  ", 10).is_empty());
+    }
+
+    #[test]
+    fn line_hits_know_where_they_match() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("a.md"), "  Rust と rust の話\nほか\n").unwrap();
+        let v = Vault::open(dir.path()).unwrap();
+        let hits = search(&v, "rust", 10);
+        let line = &hits[0].lines[0];
+        assert_eq!(line.text, "Rust と rust の話");
+        let words: Vec<&str> = line
+            .matches
+            .iter()
+            .map(|&(a, b)| &line.text[a..b])
+            .collect();
+        assert_eq!(words, ["Rust", "rust"]);
+        // 重なる一致はつなげる
+        assert_eq!(
+            match_ranges(
+                "abcd",
+                &[Regex::new("abc").unwrap(), Regex::new("cd").unwrap()]
+            ),
+            [(0, 4)]
+        );
     }
 }

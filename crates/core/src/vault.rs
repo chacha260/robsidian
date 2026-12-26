@@ -226,6 +226,9 @@ fn atomic_write(path: &Path, data: &[u8]) -> Result<()> {
     Ok(())
 }
 
+/// プロパティの改名の結果: (変えたノート, 変えられなかったノートと理由)
+pub type PropertyRename = (Vec<String>, Vec<(String, String)>);
+
 impl Vault {
     pub fn open(root: impl AsRef<Path>) -> Result<Self> {
         let root = root.as_ref();
@@ -1234,6 +1237,45 @@ impl Vault {
         atomic_write(&path, json.as_bytes()).context("failed to save .obsidian/types.json")
     }
 
+    /// すべてのノートでプロパティの名前を変える（`skip` が true のノートは除く。開いているノートなど）。
+    /// 変えたノートと、変えられなかったノート（理由つき）を返す。型の指定（`types.json`）も移す
+    pub fn rename_property(
+        &mut self,
+        old: &str,
+        new: &str,
+        skip: &dyn Fn(&str) -> bool,
+    ) -> Result<PropertyRename> {
+        crate::props::check_key(new).map_err(|e| anyhow::anyhow!(e))?;
+        let targets: Vec<(String, String)> = self
+            .notes
+            .values()
+            .filter(|n| !skip(&n.path))
+            .filter(|n| {
+                crate::props::read(&n.text).is_some_and(|ps| ps.iter().any(|p| p.key == old))
+            })
+            .map(|n| (n.path.clone(), n.text.clone()))
+            .collect();
+        let mut done = Vec::new();
+        let mut failed = Vec::new();
+        for (path, text) in targets {
+            match crate::props::rename(&text, old, new) {
+                Ok(out) => match self.write_note(&path, &out) {
+                    Ok(()) => done.push(path),
+                    Err(e) => failed.push((path, format!("{e:#}"))),
+                },
+                Err(why) => failed.push((path, why)),
+            }
+        }
+        done.sort();
+        failed.sort();
+        // 型の指定を新しい名前に移す（新しい名前に指定が無いときだけ）
+        let types = self.property_types();
+        if let (Some(&ty), None) = (types.get(old), types.get(new.trim())) {
+            self.set_property_type(new.trim(), ty)?;
+        }
+        Ok((done, failed))
+    }
+
     /// vault のノートで使われているプロパティの名前（多い順）
     pub fn property_keys(&self) -> Vec<String> {
         let mut count: HashMap<String, usize> = HashMap::new();
@@ -1693,6 +1735,39 @@ mod tests {
         let rel = v.daily().unwrap();
         let title = rel.trim_start_matches("Daily/").trim_end_matches(".md");
         assert_eq!(v.note(&rel).unwrap().text, format!("# {title}\n- "));
+    }
+
+    #[test]
+    fn rename_property_everywhere() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("a.md"), "---\nstat: a\n---\n").unwrap();
+        fs::write(dir.path().join("b.md"), "---\nstat: b\nstatus: x\n---\n").unwrap();
+        fs::write(dir.path().join("c.md"), "---\nstat: c\n---\n").unwrap();
+        fs::write(dir.path().join("d.md"), "no props").unwrap();
+        let mut v = Vault::open(dir.path()).unwrap();
+        v.set_property_type("stat", crate::props::PropType::Text)
+            .unwrap();
+        let (done, failed) = v
+            .rename_property("stat", "status", &|p: &str| p == "c.md")
+            .unwrap();
+        assert_eq!(done, ["a.md"]);
+        // b.md にはもう status がある
+        assert_eq!(failed.len(), 1);
+        assert_eq!(failed[0].0, "b.md");
+        assert_eq!(
+            fs::read_to_string(dir.path().join("a.md")).unwrap(),
+            "---\nstatus: a\n---\n"
+        );
+        // 除いたノートは変えない
+        assert_eq!(
+            fs::read_to_string(dir.path().join("c.md")).unwrap(),
+            "---\nstat: c\n---\n"
+        );
+        assert_eq!(
+            v.property_types().get("status"),
+            Some(&crate::props::PropType::Text)
+        );
+        assert!(v.rename_property("stat", "a:b", &|_: &str| false).is_err());
     }
 
     #[test]

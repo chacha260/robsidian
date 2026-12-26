@@ -2,7 +2,7 @@
 //!
 //! 開いているノート（`App::tabs`）は全体で1つの並びとして持ち、ここでは「どのノートがどのペインに
 //! 並んでいるか」と「分割の形」だけを持つ。フォーカスのあるペインは、アクティブなタブのあるペイン。
-//! 同じノートを2つのペインに出すことはしない（エディタの状態はノートごとに1つなので）。
+//! 同じノートを2つ以上のペインに出せる（本文はノートごとに1つで、エディタの状態はペインごと）。
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -70,6 +70,19 @@ impl Panes {
             .map(|(&id, _)| id)
     }
 
+    /// そのペインにそのノートがあるか
+    pub fn contains(&self, id: usize, path: &str) -> bool {
+        self.tabs(id).iter().any(|t| t == path)
+    }
+
+    /// そのノートを出しているペインの数
+    pub fn count(&self, path: &str) -> usize {
+        self.panes
+            .values()
+            .filter(|p| p.tabs.iter().any(|t| t == path))
+            .count()
+    }
+
     pub fn tabs(&self, id: usize) -> &[String] {
         self.panes.get(&id).map_or(&[], |p| p.tabs.as_slice())
     }
@@ -98,7 +111,9 @@ impl Panes {
         for p in self.panes.values_mut() {
             p.tabs.retain(|t| open.contains(t));
         }
-        if let Some(id) = active.and_then(|a| self.pane_of(a)) {
+        // フォーカスのあるペインにアクティブなノートがあれば、そのまま（同じノートがほかのペインにもあるとき）
+        let keep = active.is_some_and(|a| self.contains(self.focused, a));
+        if let Some(id) = active.and_then(|a| self.pane_of(a)).filter(|_| !keep) {
             self.focused = id;
         }
         for path in open {
@@ -114,7 +129,12 @@ impl Panes {
             }
         }
         if let Some(a) = active {
-            if let Some(id) = self.pane_of(a) {
+            let id = if self.contains(self.focused, a) {
+                Some(self.focused)
+            } else {
+                self.pane_of(a)
+            };
+            if let Some(id) = id {
                 self.focused = id;
                 self.panes.entry(id).or_default().current = Some(a.to_string());
             }
@@ -162,9 +182,8 @@ impl Panes {
     }
 
     /// フォーカスのあるペインを `dir` の向きに分け、新しいペインに `path` を出す
-    /// （ほかのペインにあれば移す）。新しいペインにフォーカスを移し、その番号を返す
+    /// （ほかのペインにあっても、そのまま残す）。新しいペインにフォーカスを移し、その番号を返す
     pub fn split(&mut self, dir: Dir, path: &str) -> usize {
-        self.remove_tab(path);
         let id = self.new_id();
         let target = self.focused;
         if !insert_next(&mut self.root, target, id, dir) {
@@ -213,23 +232,30 @@ impl Panes {
         }
     }
 
-    fn remove_tab(&mut self, path: &str) {
-        for p in self.panes.values_mut() {
+    /// そのペインからタブを除く（ノートは閉じない）。空になったペインは閉じる
+    pub fn remove_from(&mut self, id: usize, path: &str) {
+        if let Some(p) = self.panes.get_mut(&id) {
             p.tabs.retain(|t| t != path);
             if p.current.as_deref() == Some(path) {
-                p.current = None;
+                p.current = p.tabs.first().cloned();
             }
+        }
+        if self.tabs(id).is_empty() && self.panes.len() > 1 {
+            self.remove_pane(id);
         }
     }
 
-    /// タブを `to` のペインの、`before` の前（無ければ最後）に移す。移した先にフォーカスを移す
-    pub fn move_tab(&mut self, path: &str, to: usize, before: Option<&str>) {
+    /// タブを `from` のペインから `to` のペインの、`before` の前（無ければ最後）に移す。移した先にフォーカスを移す
+    pub fn move_tab(&mut self, path: &str, from: usize, to: usize, before: Option<&str>) {
         if !self.panes.contains_key(&to) || before == Some(path) {
             return;
         }
-        let from = self.pane_of(path);
-        self.remove_tab(path);
+        if let Some(p) = self.panes.get_mut(&from) {
+            p.tabs.retain(|t| t != path);
+        }
         let pane = self.panes.entry(to).or_default();
+        // 移す先にもう同じノートがあれば、並べ替えになる
+        pane.tabs.retain(|t| t != path);
         let at = before
             .and_then(|b| pane.tabs.iter().position(|t| t == b))
             .unwrap_or(pane.tabs.len());
@@ -237,16 +263,37 @@ impl Panes {
         pane.current = Some(path.to_string());
         self.focused = to;
         // 空になったペインを閉じる
-        if let Some(from) = from.filter(|&f| f != to) {
-            if self.tabs(from).is_empty() {
-                self.remove_pane(from);
-            }
+        if from != to && self.tabs(from).is_empty() && self.panes.contains_key(&from) {
+            self.remove_pane(from);
         }
     }
 
-    /// 同じペインの、次（前）のタブ
-    pub fn cycle(&self, path: &str, forward: bool) -> Option<String> {
-        let tabs = self.tabs(self.pane_of(path)?);
+    /// タブを `target` のペインの `dir` の向き（右か下）に落として、新しいペインを作る。
+    /// `from` のペインからは除く（そのペインのタブがそれだけで、`target` と同じなら残す）。新しいペインの番号を返す
+    pub fn split_with(&mut self, path: &str, from: usize, target: usize, dir: Dir) -> usize {
+        if self.panes.contains_key(&target) {
+            self.focused = target;
+        }
+        let id = self.split(dir, path);
+        let only = self.tabs(from).len() <= 1;
+        if from != target || !only {
+            if let Some(p) = self.panes.get_mut(&from) {
+                p.tabs.retain(|t| t != path);
+                if p.current.as_deref() == Some(path) {
+                    p.current = p.tabs.first().cloned();
+                }
+            }
+            if self.tabs(from).is_empty() && self.panes.contains_key(&from) {
+                self.remove_pane(from);
+            }
+        }
+        self.focused = id;
+        id
+    }
+
+    /// そのペインの、次（前）のタブ
+    pub fn cycle(&self, pane: usize, path: &str, forward: bool) -> Option<String> {
+        let tabs = self.tabs(pane);
         let i = tabs.iter().position(|t| t == path)?;
         let n = tabs.len();
         let j = if forward {
@@ -411,11 +458,12 @@ mod tests {
         assert_eq!(p.tabs(0), ["a", "b", "c"]);
         assert!(!p.is_split());
 
-        // 右に分けて b を出す
+        // 右に分けて b を出す（元のペインにも残る）
         let right = p.split(Dir::Row, "b");
         assert_eq!(p.focused, right);
-        assert_eq!(p.tabs(0), ["a", "c"]);
+        assert_eq!(p.tabs(0), ["a", "b", "c"]);
         assert_eq!(p.tabs(right), ["b"]);
+        assert_eq!(p.count("b"), 2);
         // その下に分けて c を出す
         let below = p.split(Dir::Column, "c");
         assert_eq!(p.order(), [0, right, below]);
@@ -435,6 +483,10 @@ mod tests {
         // ノートを閉じてペインが空になったら、ペインも閉じる
         p.sync(&open(&["a", "b", "c"]), Some("a"));
         assert_eq!(p.order(), [0, right]);
+        // ペインからタブだけを除く（ノートはほかのペインに残る）
+        p.remove_from(right, "b");
+        assert_eq!(p.tabs(right), ["c"]);
+        assert!(p.contains(0, "b"));
         p.sync(&open(&["a"]), Some("a"));
         assert!(!p.is_split());
         assert_eq!(p.root, Node::Pane(0));
@@ -443,7 +495,7 @@ mod tests {
     #[test]
     fn new_tabs_go_to_the_focused_pane() {
         let mut p = Panes::default();
-        p.sync(&open(&["a", "b"]), Some("a"));
+        p.sync(&open(&["a"]), Some("a"));
         let right = p.split(Dir::Row, "b");
         p.sync(&open(&["a", "b", "x"]), Some("b"));
         assert_eq!(p.tabs(right), ["b", "x"]);
@@ -451,27 +503,50 @@ mod tests {
         p.sync(&open(&["a", "b", "x"]), Some("a"));
         assert_eq!(p.focused, 0);
         assert_eq!(p.current(right), Some("b"));
-        assert_eq!(p.cycle("b", true).as_deref(), Some("x"));
-        assert_eq!(p.cycle("b", false).as_deref(), Some("x"));
+        assert_eq!(p.cycle(right, "b", true).as_deref(), Some("x"));
+        assert_eq!(p.cycle(right, "b", false).as_deref(), Some("x"));
         assert_eq!(p.next_pane(), Some(right));
+        // 同じノートが2つのペインにあるとき、フォーカスのあるペインは変えない
+        let again = p.split(Dir::Column, "a");
+        p.sync(&open(&["a", "b", "x"]), Some("a"));
+        assert_eq!(p.focused, again);
     }
 
     #[test]
     fn move_tabs_between_panes() {
         let mut p = Panes::default();
-        p.sync(&open(&["a", "b", "c"]), Some("a"));
+        p.sync(&open(&["a", "b"]), Some("a"));
         let right = p.split(Dir::Row, "c");
         // 並べ替え
-        p.move_tab("b", 0, Some("a"));
+        p.move_tab("b", 0, 0, Some("a"));
         assert_eq!(p.tabs(0), ["b", "a"]);
         // 別のペインへ
-        p.move_tab("a", right, None);
+        p.move_tab("a", 0, right, None);
         assert_eq!(p.tabs(right), ["c", "a"]);
         assert_eq!(p.focused, right);
         // 最後のタブを移すと、元のペインは閉じる
-        p.move_tab("b", right, Some("c"));
+        p.move_tab("b", 0, right, Some("c"));
         assert_eq!(p.tabs(right), ["b", "c", "a"]);
         assert!(!p.is_split());
+    }
+
+    #[test]
+    fn drop_a_tab_on_the_edge() {
+        let mut p = Panes::default();
+        p.sync(&open(&["a", "b"]), Some("a"));
+        // b を同じペインの右端に落とすと、右に新しいペインができて b が移る
+        let right = p.split_with("b", 0, 0, Dir::Row);
+        assert_eq!(p.tabs(0), ["a"]);
+        assert_eq!(p.tabs(right), ["b"]);
+        assert_eq!(p.focused, right);
+        // ペインに1つだけのタブを、そのペインの下端に落とすと、元にも残る
+        let below = p.split_with("b", right, right, Dir::Column);
+        assert_eq!(p.tabs(right), ["b"]);
+        assert_eq!(p.tabs(below), ["b"]);
+        // ほかのペインの最後のタブを落とすと、元のペインは閉じる
+        let r2 = p.split_with("a", 0, below, Dir::Row);
+        assert!(!p.panes.contains_key(&0));
+        assert_eq!(p.tabs(r2), ["a"]);
     }
 
     #[test]

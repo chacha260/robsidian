@@ -85,7 +85,16 @@ pub fn changes(root: &Path) -> Result<Vec<String>> {
 
 /// vault以下の変更をすべてコミットする。変更が無ければ `None`、あれば短いコミットID。
 pub fn snapshot(root: &Path, message: &str) -> Result<Option<String>> {
-    run(git(root).args(["add", "-A", "--", "."]).args(EXCLUDES))?;
+    // .gitignore で無視しているものを「外す」と書くと git add が失敗するので、書かない
+    let ignored = |spec: &str| {
+        git(root)
+            .args(["check-ignore", "-q", "--"])
+            .arg(spec.trim_start_matches(":(exclude)"))
+            .status()
+            .is_ok_and(|s| s.success())
+    };
+    let excludes = EXCLUDES.iter().filter(|s| !ignored(s));
+    run(git(root).args(["add", "-A", "--", "."]).args(excludes))?;
     // vault以下でステージされたものがあるか
     let staged = git(root)
         .args(["diff", "--cached", "--quiet", "--", "."])
@@ -162,6 +171,29 @@ pub fn pull(root: &Path) -> Result<String> {
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
         .unwrap_or_default();
     Ok(format!("{n}件のコミットを取り込みました"))
+}
+
+/// リモートの情報を取ってくる（`git fetch`）。作業ツリーは変えない。追跡先が無ければ何もしない。
+/// 取ってきた後のリモートとの差を返す
+pub fn fetch(root: &Path) -> Result<Option<Upstream>> {
+    if upstream(root)?.is_none() {
+        return Ok(None);
+    }
+    let out = git(root)
+        .args(["fetch", "--quiet"])
+        // 自動で動くので、何か聞かれても答えられない（GIT_TERMINAL_PROMPT は `git` で切ってある）
+        .stdin(std::process::Stdio::null())
+        .output()
+        .context("git を実行できません")?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr);
+        let line = err
+            .lines()
+            .find(|l| !l.trim().is_empty())
+            .unwrap_or("git fetch が失敗しました");
+        bail!("{}", line.trim());
+    }
+    upstream(root)
 }
 
 /// こちらのコミットをリモートへ送る（`git push`）。
@@ -327,9 +359,10 @@ mod tests {
             d
         };
         let a = clone("a");
-        // 追跡先が無いうちは pull / push できない
+        // 追跡先が無いうちは pull / push できない（fetch は何もしない）
         assert!(upstream(&a).unwrap().is_none());
         assert!(pull(&a).is_err());
+        assert!(fetch(&a).unwrap().is_none());
         fs::write(a.join("n.md"), "1\n2\n3\n").unwrap();
         snapshot(&a, "first").unwrap();
         sh(&a, &["push", "-q", "-u", "origin", "main"]);
@@ -343,6 +376,12 @@ mod tests {
         assert_eq!(upstream(&b).unwrap().unwrap().ahead, 1);
         assert_eq!(push(&b).unwrap(), "1件のコミットを送りました");
         assert_eq!(push(&b).unwrap(), "送るコミットはありません");
+
+        // fetch はリモートの情報だけを取ってくる（作業ツリーは変えない）
+        assert_eq!(upstream(&a).unwrap().unwrap().behind, 0);
+        let up = fetch(&a).unwrap().unwrap();
+        assert_eq!(up.behind, 1);
+        assert_eq!(fs::read_to_string(a.join("n.md")).unwrap(), "1\n2\n3\n");
 
         // 手元に未コミットの変更があっても取り込める（別の行なので競合しない）
         fs::write(a.join("n.md"), "0\n1\n2\n3\n").unwrap();
@@ -374,6 +413,33 @@ mod tests {
         );
         let err = push(&a).unwrap_err().to_string();
         assert!(err.contains("先に取り込んで"), "{err}");
+    }
+
+    #[test]
+    fn snapshot_when_robsidian_is_ignored() {
+        if Command::new("git").arg("--version").output().is_err() {
+            return;
+        }
+        for ignore in [
+            ".robsidian\n",
+            ".robsidian/\n",
+            ".robsidian/workspace.json\n",
+        ] {
+            let dir = repo();
+            let root = dir.path();
+            fs::create_dir_all(root.join(".robsidian/history")).unwrap();
+            fs::write(root.join(".robsidian/history/x"), "h").unwrap();
+            fs::write(root.join(".robsidian/workspace.json"), "{}").unwrap();
+            fs::write(root.join(".gitignore"), ignore).unwrap();
+            fs::write(root.join("a.md"), "a").unwrap();
+            assert!(snapshot(root, "first").unwrap().is_some(), "{ignore}");
+            let out = git(root).args(["ls-files"]).output().unwrap();
+            assert_eq!(
+                String::from_utf8_lossy(&out.stdout),
+                ".gitignore\na.md\n",
+                "{ignore}"
+            );
+        }
     }
 
     #[test]

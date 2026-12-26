@@ -185,14 +185,14 @@ enum PluginCmd {
     Run {
         /// プラグインの id（フォルダ名）
         plugin: String,
-        /// command / codeblock / panel / event
+        /// command / codeblock / panel / event / completion
         kind: String,
-        /// command・panel の id、codeblock の言語、event の save / open
+        /// command・panel・completion の id、codeblock の言語、event の save / open
         id: String,
         /// このノートについて呼ぶ（本文もリクエストに入れる）
         #[arg(short, long)]
         note: Option<String>,
-        /// コードブロックの中身や選択範囲（省くと、標準入力がつながっていればそこから読む）
+        /// コードブロックの中身、選択範囲、補完で入力した語（省くと、標準入力がつながっていればそこから読む）
         #[arg(long)]
         text: Option<String>,
     },
@@ -698,7 +698,9 @@ fn run(cli: Cli) -> Result<()> {
                         bail!("プラグインが見つかりません: {id}");
                     };
                     let Some(kind) = plugin::Kind::parse(&kind) else {
-                        bail!("kind は command / codeblock / panel / event のどれかです: {kind}");
+                        bail!(
+                            "kind は command / codeblock / panel / event / completion のどれかです: {kind}"
+                        );
                     };
                     // 標準入力を使うのはコードブロック（中身）とコマンド（選択範囲）だけ
                     let reads_stdin =
@@ -717,8 +719,11 @@ fn run(cli: Cli) -> Result<()> {
                             line: None,
                         });
                     }
-                    if kind == plugin::Kind::Codeblock {
-                        req.code = text;
+                    match kind {
+                        plugin::Kind::Codeblock => req.code = text,
+                        // 補完は --text に入力した語（trigger の後）を渡す
+                        plugin::Kind::Completion => req.prefix = Some(text.unwrap_or_default()),
+                        _ => {}
                     }
                     let res = match p.manifest.mode {
                         plugin::Mode::Once => plugin::execute(p, &req)?,

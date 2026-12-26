@@ -121,6 +121,8 @@ pub enum DecoKind {
     Math { tex: String, display: bool },
     /// 文中の画像（範囲は幅を確保した1文字。中身はリンク先と描く大きさ）
     InlineImage(String, Vec2),
+    /// ` ```rob-query ` ブロックの結果（範囲はブロック全体、中身はクエリ）。最初の行の高さに結果の場所を確保する
+    Query(String),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -145,6 +147,8 @@ pub struct Options<'a> {
     pub callout_open: &'a dyn Fn(usize) -> Option<bool>,
     /// 数式（TeX, 表示数式か）を描いたときの大きさ。描けなければ None
     pub math: &'a dyn Fn(&str, bool) -> Option<Vec2>,
+    /// クエリブロックの結果を描く高さ（前回の描画で測った値）。結果を描かないなら None
+    pub query: &'a dyn Fn(&str) -> Option<f32>,
     /// frontmatterを畳む（プロパティ欄を出しているとき）
     pub hide_frontmatter: bool,
     /// 検索で一致した範囲（バイト位置）と、そのうち選択中のものの番号
@@ -751,6 +755,8 @@ fn layout_part(text: &str, opt: &Options, frontmatter: bool, line_base: usize) -
     let mut math_block: Option<(usize, bool, usize, f32, String)> = None;
     // 処理中のコードブロックの色分け結果: (本文の最初の行, 行ごとの (色, バイト数))
     let mut code: Option<(usize, highlight::Lines)> = None;
+    // 結果を描いているクエリブロックの最後の行（その行まで高さ0で隠す）
+    let mut query_end: Option<usize> = None;
     let lines: Vec<&str> = text.split_inclusive('\n').collect();
     fn content(raw: &str) -> &str {
         raw.trim_end_matches(['\n', '\r'])
@@ -777,6 +783,16 @@ fn layout_part(text: &str, opt: &Options, frontmatter: bool, line_base: usize) -
             continue;
         }
 
+        if let Some(end) = query_end {
+            let mut gone = p.mark(true);
+            gone.line_height = Some(0.0);
+            p.push(raw, gone);
+            if n >= end {
+                query_end = None;
+            }
+            continue;
+        }
+
         let marker = {
             let b = trimmed.as_bytes();
             b.first()
@@ -784,6 +800,41 @@ fn layout_part(text: &str, opt: &Options, frontmatter: bool, line_base: usize) -
                 .map(|&c| (c, b.iter().take_while(|&&x| x == c).count()))
                 .filter(|&(_, len)| len >= 3)
         };
+        // ライブ表示: カーソルが触れていない ```rob-query ブロックは、結果を描く
+        if let (None, Some((ch, len)), true) = (fence, marker, opt.live) {
+            let lang = trimmed.trim_start_matches(['`', '~']).trim();
+            let end = (lang == "rob-query")
+                .then(|| {
+                    (n + 1..lines.len()).find(|&i| {
+                        let t = content(lines[i]).trim_start();
+                        let run = t.bytes().take_while(|&c| c == ch).count();
+                        run >= len && t[run..].trim().is_empty()
+                    })
+                })
+                .flatten();
+            if let Some(end) = end {
+                let block: usize = lines[n..=end].iter().map(|l| l.chars().count()).sum();
+                let query: String = lines[n + 1..end]
+                    .iter()
+                    .map(|l| content(l).trim())
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                let height = (opt.query)(query.trim());
+                if let Some(height) = height.filter(|_| p.hidden(p.chars..p.chars + block)) {
+                    let start = p.chars;
+                    let mut first = p.mark(true);
+                    first.line_height = Some(height + 8.0);
+                    first.valign = Align::TOP;
+                    p.push(raw, first);
+                    p.deco(
+                        DecoKind::Query(query.trim().to_string()),
+                        start..start + block,
+                    );
+                    query_end = Some(end);
+                    continue;
+                }
+            }
+        }
         let closes =
             matches!((marker, fence), (Some((c, l)), Some((oc, ol))) if c == oc && l >= ol);
         if fence.is_some() || marker.is_some() {
@@ -1598,6 +1649,22 @@ pub fn completion_start(text: &str, cursor: usize) -> Option<usize> {
 ///
 /// egui の `Galley::pos_from_cursor` は先頭の行から順にたどるので、長いノートで装飾ごとに呼ぶと遅い
 /// （行数 × 装飾の数）。行ごとの先頭の文字位置を覚えておき、二分探索で引く。
+/// プラグインの補完: カーソルの前が「`trigger` + 空白を含まない語」なら、`trigger` のバイト位置。
+/// `trigger` は行頭か空白の直後にあること（`http://` の `:` などで始めないように）
+pub fn trigger_start(text: &str, cursor: usize, trigger: char) -> Option<usize> {
+    let cursor = cursor.min(text.len());
+    let line_start = text[..cursor].rfind('\n').map_or(0, |i| i + 1);
+    let before = &text[line_start..cursor];
+    let at = before.rfind(trigger)?;
+    let word = &before[at + trigger.len_utf8()..];
+    if word.contains(char::is_whitespace) {
+        return None;
+    }
+    let prev = before[..at].chars().next_back();
+    prev.is_none_or(char::is_whitespace)
+        .then_some(line_start + at)
+}
+
 pub struct RowIndex {
     /// 各行の先頭の文字位置
     starts: Vec<usize>,
@@ -1642,6 +1709,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn plugin_completion_trigger() {
+        assert_eq!(trigger_start("a :smi", 6, ':'), Some(2));
+        assert_eq!(trigger_start(":smi", 4, ':'), Some(0));
+        assert_eq!(trigger_start("x\n@太郎", "x\n@太郎".len(), '@'), Some(2));
+        // 空白の後でないと始めない
+        assert_eq!(trigger_start("http://x", 8, ':'), None);
+        // 語の途中に空白があれば終わり
+        assert_eq!(trigger_start(":a b", 4, ':'), None);
+        // 入力したばかり（語が空）でも位置は返す（何文字で聞くかは呼ぶ側が決める）
+        assert_eq!(trigger_start("a :", 3, ':'), Some(2));
+    }
+
+    #[test]
     fn helpers() {
         let t = "あ[[Note A|x]]\n見出し [m](b.md) [[Par";
         assert_eq!(link_at(t, 6).as_deref(), Some("Note A"));
@@ -1677,6 +1757,7 @@ mod tests {
                 image: &image,
                 note_embed: &|_: &str| None,
                 callout_open: &|_: usize| None,
+                query: &|_: &str| None,
                 math: &|tex: &str, display: bool| {
                     Some(Vec2::new(
                         tex.len() as f32 * 7.0,
@@ -1703,6 +1784,7 @@ mod tests {
             image: &|t: &str| (t == "pic.png").then_some(Vec2::new(100.0, 50.0)),
             note_embed: &|_: &str| None,
             callout_open,
+            query: &|q: &str| (!q.is_empty()).then_some(40.0),
             math: &|tex: &str, display: bool| {
                 Some(Vec2::new(
                     tex.len() as f32 * 7.0,
@@ -1714,8 +1796,39 @@ mod tests {
     }
 
     #[test]
+    fn query_block_shows_results_unless_cursor_touches() {
+        let colors = Colors::new(true);
+        let folds = |_: usize| None;
+        let text = "a\n```rob-query\ntask:todo\n```\nb\n";
+        let opt = options_for_test(&colors, None, &folds);
+        let l = layout(text, &opt);
+        let q = l
+            .decos
+            .iter()
+            .find(|d| matches!(&d.kind, DecoKind::Query(q) if q == "task:todo"))
+            .expect("結果を描く");
+        // 範囲はブロック全体（```rob-query から ``` の改行まで）
+        assert_eq!(
+            q.chars,
+            2..2 + "```rob-query\ntask:todo\n```\n".chars().count()
+        );
+        // カーソルが触れていればソースを見せる
+        let opt = options_for_test(&colors, Some((5, 5)), &folds);
+        assert!(!layout(text, &opt)
+            .decos
+            .iter()
+            .any(|d| matches!(d.kind, DecoKind::Query(_))));
+        // 閉じていないブロックはソースのまま
+        let opt = options_for_test(&colors, None, &folds);
+        assert!(!layout("```rob-query\ntask:todo\n", &opt)
+            .decos
+            .iter()
+            .any(|d| matches!(d.kind, DecoKind::Query(_))));
+    }
+
+    #[test]
     fn block_cache_matches_full_layout() {
-        let doc = "---\na: b\n\nc: d\n---\n# 見出し\n\n本文 **太字** [[リンク]]\n続き\n\n```rust\nfn a() {}\n\nfn b() {}\n```\n\n$$\nx\n\ny\n$$\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\n> [!note]- 畳む\n> 中身\n\n> [!tip]\n> 本文\n\n- [ ] タスク\n- 項目\n\n---\n\n![[pic.png]]\n\n```\n閉じない\n\nコード";
+        let doc = "---\na: b\n\nc: d\n---\n# 見出し\n\n本文 **太字** [[リンク]]\n続き\n\n```rust\nfn a() {}\n\nfn b() {}\n```\n\n$$\nx\n\ny\n$$\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\n> [!note]- 畳む\n> 中身\n\n> [!tip]\n> 本文\n\n- [ ] タスク\n- 項目\n\n```rob-query\ntask:todo\n```\n\n---\n\n![[pic.png]]\n\n```\n閉じない\n\nコード";
         // 空行を挟まずに書いたもの（表やコールアウトのすぐ後に本文、見出しの連続など）
         let tight = "# 一\n## 二\n本文\n| a | b |\n|---|---|\n| 1 | 2 |\n続き\n> [!note]+ 開く\n> 中\n後\n> 引用\n- [x] 済\n```\nx\n```\n$$\nz\n$$\n終わり $y$ **b**\n";
         for doc in [doc, tight] {
@@ -1962,6 +2075,7 @@ mod tests {
                 image: &image,
                 note_embed: &|_: &str| None,
                 callout_open: &|_: usize| None,
+                query: &|_: &str| None,
                 math: &|tex: &str, display: bool| {
                     Some(Vec2::new(
                         tex.len() as f32 * 7.0,
@@ -2011,6 +2125,7 @@ mod tests {
                 image: &image,
                 note_embed: &|_: &str| None,
                 callout_open: &|_: usize| None,
+                query: &|_: &str| None,
                 math: &|tex: &str, display: bool| {
                     Some(Vec2::new(
                         tex.len() as f32 * 7.0,
@@ -2049,6 +2164,7 @@ mod tests {
                 image: &image,
                 note_embed: &embed,
                 callout_open: &|_: usize| None,
+                query: &|_: &str| None,
                 math: &|_: &str, _: bool| None,
                 hide_frontmatter: false,
             },
@@ -2210,6 +2326,7 @@ mod tests {
                     image: &image,
                     note_embed: &|_: &str| None,
                     callout_open: &open,
+                    query: &|_: &str| None,
                     math: &|_: &str, _: bool| None,
                     hide_frontmatter: false,
                 },

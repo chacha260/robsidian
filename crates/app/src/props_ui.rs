@@ -29,6 +29,12 @@ pub struct PropsPanel {
     months: HashMap<String, NaiveDate>,
     /// 型を変えた（アプリが `types.json` に書く）
     pub pending_type: Option<(String, PropType)>,
+    /// 名前を変えている途中: (元の名前, 入力中の名前, すべてのノートで変えるか, 次の描画で入力欄にフォーカスを移すか)
+    renaming: Option<(String, String, bool, bool)>,
+    /// すべてのノートで名前を変える（アプリが行う）: (元の名前, 新しい名前)
+    pub pending_rename_all: Option<(String, String)>,
+    /// 知らせること（名前を変えられなかったなど）
+    pub message: Option<String>,
 }
 
 fn display(v: &Value) -> String {
@@ -207,11 +213,10 @@ impl PropsPanel {
                         .unwrap_or_else(|| PropType::infer(&p.key, &p.value));
                     ui.horizontal(|ui| {
                         self.type_button(ui, &p.key, ty, colors);
-                        // 名前の列は幅をそろえる
-                        ui.add_sized(
-                            [96.0, ui.spacing().interact_size.y],
-                            egui::Label::new(RichText::new(&p.key).color(colors.dim)).truncate(),
-                        );
+                        // 名前の列は幅をそろえる。押すとその場で名前を変えられる
+                        if let Some(new) = self.key_ui(ui, path, text, &p.key, colors) {
+                            result = Some(new);
+                        }
                         if let Some(new) = self.value_ui(ui, path, text, p, ty, field_width, colors)
                         {
                             result = Some(new);
@@ -231,6 +236,89 @@ impl PropsPanel {
             });
         ui.add_space(6.0);
         result
+    }
+
+    /// プロパティの名前。押すと入力欄になり、Enter（かフォーカスを外す）で名前を変える。Esc でやめる。
+    /// 右クリックで、すべてのノートで変えることもできる
+    fn key_ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        path: &str,
+        text: &str,
+        key: &str,
+        colors: &Colors,
+    ) -> Option<String> {
+        let size = [96.0, ui.spacing().interact_size.y];
+        let editing = self.renaming.as_ref().is_some_and(|(k, ..)| k == key);
+        if !editing {
+            let resp = ui
+                .add_sized(
+                    size,
+                    egui::Button::new(RichText::new(key).color(colors.dim))
+                        .frame(false)
+                        .truncate(),
+                )
+                .on_hover_text("クリックで名前を変える（右クリックで、すべてのノートで変える）");
+            if resp.clicked() {
+                self.renaming = Some((key.to_string(), key.to_string(), false, true));
+            }
+            resp.context_menu(|ui| {
+                if ui.button("名前を変える").clicked() {
+                    self.renaming = Some((key.to_string(), key.to_string(), false, true));
+                    ui.close();
+                }
+                if ui.button("すべてのノートで名前を変える…").clicked() {
+                    self.renaming = Some((key.to_string(), key.to_string(), true, true));
+                    ui.close();
+                }
+            });
+            return None;
+        }
+        let (old, buf, everywhere, focus) = self.renaming.as_mut().expect("上で確かめた");
+        let id = egui::Id::unique(("prop-key", path, old.as_str()));
+        let hint = if *everywhere {
+            "すべてのノートで"
+        } else {
+            "新しい名前"
+        };
+        let resp = ui.add_sized(size, TextEdit::singleline(buf).id(id).hint_text(hint));
+        if *everywhere {
+            resp.clone()
+                .on_hover_text("Enter で、この名前のプロパティをすべてのノートで変えます");
+        }
+        if std::mem::take(focus) {
+            resp.request_focus();
+        }
+        if !resp.lost_focus() {
+            return None;
+        }
+        let cancelled = ui.input(|i| i.key_pressed(egui::Key::Escape));
+        let (old, new, everywhere, _) = self.renaming.take().expect("上で確かめた");
+        let new = new.trim().to_string();
+        if cancelled || new == old {
+            return None;
+        }
+        if let Err(why) = props::check_key(&new) {
+            self.message = Some(why);
+            return None;
+        }
+        if everywhere {
+            self.pending_rename_all = Some((old, new));
+            return None;
+        }
+        match props::rename(text, &old, &new) {
+            Ok(out) => {
+                // 入力途中の値は新しい名前で持ち直す
+                if let Some(v) = self.buffers.remove(&old) {
+                    self.buffers.insert(new, v);
+                }
+                Some(out)
+            }
+            Err(why) => {
+                self.message = Some(why);
+                None
+            }
+        }
     }
 
     /// 行の先頭の型の印。クリックで型を選ぶ

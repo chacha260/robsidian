@@ -1,0 +1,11 @@
+# 入力のたびの補完の例（常駐するプラグイン。Python 3）。robsidian.py は weekly と同じもの
+name = "定型文"
+version = "0.1.0"
+description = "行頭か空白の後に ;today などと打つと、日付や記号を補う"
+mode = "server"                # 補完は入力のたびに呼ぶので、常駐するプラグインだけに書ける
+run = "python3 -u main.py"
+
+[[completion]]
+id = "snippet"
+trigger = ";"                  # この文字の後に打った語を補う
+min_chars = 0                  # ; を打っただけで候補を出す
