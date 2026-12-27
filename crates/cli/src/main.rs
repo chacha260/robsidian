@@ -126,6 +126,13 @@ enum Cmd {
     },
     /// タグを改名する（本文の #タグ と子タグ、frontmatterの tags）
     TagRename { old: String, new: String },
+    /// UTF-8 でないノート（Shift_JIS など）を UTF-8 に変換する。元のファイルの写しを残す
+    ToUtf8 {
+        note: String,
+        /// 元の文字コード（Shift_JIS、EUC-JP、UTF-16LE など）。省くと推定する
+        #[arg(long)]
+        from: Option<String>,
+    },
     /// 標準入出力で、1行1リクエストのJSONに答え続ける（エディタ連携用）
     Serve,
     /// MCPサーバーとして動く（AIアシスタントから vault を検索・読み書きできるようにする）
@@ -218,6 +225,13 @@ fn find_vault(explicit: Option<PathBuf>) -> Result<PathBuf> {
             Some(p) => dir = p,
             None => return Ok(cwd),
         }
+    }
+}
+
+/// まとめての書き換えで飛ばしたノートを、理由つきで標準エラーに出す
+fn print_skipped(skipped: &[(String, String)]) {
+    for (path, why) in skipped {
+        eprintln!("skipped {path}: {why}");
     }
 }
 
@@ -369,22 +383,23 @@ fn run(cli: Cli) -> Result<()> {
             if link {
                 // 後ろから書き換えると、同じノート内の前の範囲がずれない
                 let mut changed: Vec<String> = Vec::new();
+                let mut linked = 0;
                 for m in mentions.iter().rev() {
                     let Some(text) = vault.note(&m.source).map(|n| n.text.clone()) else {
                         continue;
                     };
                     if let Some(new) = vault.link_mention_text(&text, m, &rel) {
-                        vault.write_note(&m.source, &new)?;
+                        if let Err(e) = vault.write_note(&m.source, &new) {
+                            eprintln!("skipped {}: {e:#}", m.source);
+                            continue;
+                        }
+                        linked += 1;
                         if !changed.contains(&m.source) {
                             changed.push(m.source.clone());
                         }
                     }
                 }
-                eprintln!(
-                    "linked {} mentions in {} notes",
-                    mentions.len(),
-                    changed.len()
-                );
+                eprintln!("linked {} mentions in {} notes", linked, changed.len());
                 out.lines(changed)?;
             } else if out.json {
                 out.value(&serde_json::to_value(&mentions)?)?;
@@ -501,12 +516,16 @@ fn run(cli: Cli) -> Result<()> {
             } else {
                 note_arg(&vault, &from)?
             };
-            let updated = vault.rename(&from, &to)?;
+            let done = vault.rename(&from, &to)?;
             if out.json {
-                out.value(&json!({ "updated": updated }))?;
+                out.value(&json!(done))?;
             } else {
-                eprintln!("moved {from} -> {to} ({} notes updated)", updated.len());
-                out.lines(updated)?;
+                eprintln!(
+                    "moved {from} -> {to} ({} notes updated)",
+                    done.updated.len()
+                );
+                print_skipped(&done.skipped);
+                out.lines(done.updated)?;
             }
         }
         Cmd::Graph { format } => {
@@ -563,9 +582,19 @@ fn run(cli: Cli) -> Result<()> {
             eprintln!("{n}ページを {} に書き出しました", dest.display());
         }
         Cmd::TagRename { old, new } => {
-            let changed = vault.rename_tag(&old, &new)?;
-            eprintln!("{}件のノートを書き換えました", changed.len());
-            out.lines(changed)?;
+            let done = vault.rename_tag(&old, &new)?;
+            eprintln!("{}件のノートを書き換えました", done.updated.len());
+            print_skipped(&done.skipped);
+            out.lines(done.updated)?;
+        }
+        Cmd::ToUtf8 { note, from } => {
+            let rel = note_arg(&vault, &note)?;
+            let done = vault.to_utf8(&rel, from.as_deref())?;
+            eprintln!("{rel} を {} から UTF-8 に変換しました", done.encoding);
+            if done.lossy {
+                eprintln!("読めない文字があり、� に置き換えました");
+            }
+            eprintln!("元のファイルの写し: {}", done.backup.display());
         }
         Cmd::Serve => {
             out.w.flush()?;

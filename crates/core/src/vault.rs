@@ -4,6 +4,7 @@
 //! 本文もメモリに保持するので、検索やバックリンク表示はディスクI/Oなしで返る。
 //! Obsidianのvaultとそのまま互換（`[[wikilink]]`、`#tag`、frontmatter）。
 
+use crate::encoding;
 use crate::history;
 use crate::parse::{self, Link, LinkKind, Parsed};
 use crate::template;
@@ -27,6 +28,29 @@ pub struct Note {
     pub parsed: Parsed,
     /// 最終更新（UNIX秒）
     pub mtime: u64,
+    /// UTF-8 でないファイルの、推定した文字コード。`text` はその文字コードで読んだもの。
+    /// あるあいだは読み取り専用（[`Vault::write_note`] は断る）
+    pub encoding: Option<&'static str>,
+}
+
+/// 複数のノートをまとめて書き換えた結果
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct Rewritten {
+    /// 書き換えたノート
+    pub updated: Vec<String>,
+    /// 書き換えが要るのに飛ばしたノートと、その理由
+    pub skipped: Vec<(String, String)>,
+}
+
+/// [`Vault::to_utf8`] の結果
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Converted {
+    /// 元のファイルの写し
+    pub backup: PathBuf,
+    /// 元の文字コードとして読んだもの
+    pub encoding: String,
+    /// 読めずに `�` に置き換えた文字があったか
+    pub lossy: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -194,9 +218,15 @@ fn mtime_secs(path: &Path) -> u64 {
 fn read_note(root: &Path, rel: &str) -> Option<Note> {
     let abs = root.join(rel);
     let bytes = fs::read(&abs).ok()?;
-    let text = String::from_utf8(bytes)
-        .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
-    Some(make_note(rel, text, mtime_secs(&abs)))
+    let decoded = encoding::decode(bytes);
+    let mut note = make_note(rel, decoded.text, mtime_secs(&abs));
+    note.encoding = decoded.encoding;
+    Some(note)
+}
+
+/// UTF-8 でないノートを書き換えない理由
+fn not_utf8(encoding: &str) -> String {
+    format!("UTF-8 ではないため書き換えません（{encoding} と推定）。先に UTF-8 へ変換してください")
 }
 
 fn make_note(rel: &str, text: String, mtime: u64) -> Note {
@@ -207,11 +237,12 @@ fn make_note(rel: &str, text: String, mtime: u64) -> Note {
         text,
         parsed,
         mtime,
+        encoding: None,
     }
 }
 
 /// 同じディレクトリに一時ファイルを書いてからrenameする（書き込み途中のクラッシュで壊れない）。
-fn atomic_write(path: &Path, data: &[u8]) -> Result<()> {
+pub(crate) fn atomic_write(path: &Path, data: &[u8]) -> Result<()> {
     let dir = path.parent().context("no parent directory")?;
     let name = path.file_name().context("no file name")?.to_string_lossy();
     let tmp = dir.join(format!(".{name}.rob-tmp"));
@@ -225,9 +256,6 @@ fn atomic_write(path: &Path, data: &[u8]) -> Result<()> {
     })?;
     Ok(())
 }
-
-/// プロパティの改名の結果: (変えたノート, 変えられなかったノートと理由)
-pub type PropertyRename = (Vec<String>, Vec<(String, String)>);
 
 impl Vault {
     pub fn open(root: impl AsRef<Path>) -> Result<Self> {
@@ -312,7 +340,10 @@ impl Vault {
             .map(|n| (n.parsed.aliases.clone(), self.old_targets(rel)));
         let changed = match read_note(&self.root, rel) {
             Some(note) => {
-                let same = self.notes.get(rel).is_some_and(|old| old.text == note.text);
+                let same = self
+                    .notes
+                    .get(rel)
+                    .is_some_and(|old| old.text == note.text && old.encoding == note.encoding);
                 self.notes.insert(rel.to_string(), note);
                 !same
             }
@@ -821,23 +852,44 @@ impl Vault {
     /// ディスク上のノートの現在の内容（索引ではなく実ファイルを読む）。無ければ None。
     pub fn disk_text(&self, rel: &str) -> Option<String> {
         let bytes = fs::read(self.checked(rel).ok()?).ok()?;
-        Some(
-            String::from_utf8(bytes)
-                .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()),
-        )
+        Some(encoding::decode(bytes).text)
+    }
+
+    /// ノートのファイルを書き換える（アトミック書き込み）。上書きされる内容はローカル履歴に残す。
+    /// 索引は変えない。ノートを上書きする処理は、必ずここを通すこと:
+    /// 今のファイルが UTF-8 でなければ、文字を壊さないように断る。
+    /// `expected` を渡すと、今のファイルがその内容のときだけ書く
+    fn overwrite(&self, rel: &str, text: &str, expected: Option<&str>) -> Result<()> {
+        let abs = self.checked(rel)?;
+        match fs::read(&abs) {
+            Ok(bytes) => {
+                let old = encoding::decode(bytes);
+                if let Some(encoding) = old.encoding {
+                    bail!(not_utf8(encoding));
+                }
+                if expected.is_some_and(|e| e != old.text) {
+                    bail!("外部で変更されていたため書き換えませんでした");
+                }
+                if old.text != text {
+                    // 履歴が残せなくても保存自体は止めない
+                    let _ = history::snapshot_with(&self.root, rel, &old.text, self.history_limits);
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            // 中身を確かめられないものは上書きしない
+            Err(e) => return Err(e).with_context(|| format!("failed to read {rel}")),
+        }
+        atomic_write(&abs, text.as_bytes()).with_context(|| format!("failed to save {rel}"))
     }
 
     /// ノートを保存する（アトミック書き込み）。上書きされる内容はローカル履歴に残す。
+    /// UTF-8 でないノートは、書き換えずにエラーを返す。
     pub fn write_note(&mut self, rel: &str, text: &str) -> Result<()> {
         let abs = self.checked(rel)?;
         if let Some(parent) = abs.parent() {
             fs::create_dir_all(parent)?;
         }
-        if let Some(old) = self.disk_text(rel).filter(|old| old != text) {
-            // 履歴が残せなくても保存自体は止めない
-            let _ = history::snapshot_with(&self.root, rel, &old, self.history_limits);
-        }
-        atomic_write(&abs, text.as_bytes()).with_context(|| format!("failed to save {rel}"))?;
+        self.overwrite(rel, text, None)?;
         self.register_dirs(rel);
         let old = self
             .notes
@@ -849,6 +901,32 @@ impl Vault {
         );
         self.reindex_note(rel, old);
         Ok(())
+    }
+
+    /// UTF-8 でないノートを、UTF-8 に変換する。`encoding` を省くと推定した文字コードで読む。
+    /// 元のファイルは、書き換える前に [`history::keep_original`] で残す（残せなければ変換しない）。
+    pub fn to_utf8(&mut self, rel: &str, encoding: Option<&str>) -> Result<Converted> {
+        if !is_note_path(rel) {
+            bail!("ノートではありません: {rel}");
+        }
+        let abs = self.checked(rel)?;
+        let bytes = fs::read(&abs).with_context(|| format!("failed to read {rel}"))?;
+        let Some(guessed) = encoding::decode(bytes.clone()).encoding else {
+            bail!("すでに UTF-8 です: {rel}");
+        };
+        let encoding = encoding.unwrap_or(guessed).to_string();
+        let Some((text, lossy)) = encoding::decode_as(&bytes, &encoding) else {
+            bail!("知らない文字コードです: {encoding}");
+        };
+        let backup = history::keep_original(&self.root, rel, &bytes)
+            .context("元のファイルの写しを残せないため、変換しませんでした")?;
+        atomic_write(&abs, text.as_bytes()).with_context(|| format!("failed to save {rel}"))?;
+        self.reload(rel);
+        Ok(Converted {
+            backup,
+            encoding,
+            lossy,
+        })
     }
 
     fn register_dirs(&mut self, rel: &str) {
@@ -883,7 +961,7 @@ impl Vault {
 
     /// ノート・添付ファイル・フォルダを移動/改名し、vault内のリンクを追従させる。
     /// 書き換えたノートのパス（移動後）を返す。
-    pub fn rename(&mut self, old: &str, new: &str) -> Result<Vec<String>> {
+    pub fn rename(&mut self, old: &str, new: &str) -> Result<Rewritten> {
         let old = old.trim_matches('/');
         let mut new = new.trim().replace('\\', "/").trim_matches('/').to_string();
         let old_abs = self.checked(old)?;
@@ -896,7 +974,7 @@ impl Vault {
         }
         let new_abs = self.checked(&new)?;
         if old == new {
-            return Ok(Vec::new());
+            return Ok(Rewritten::default());
         }
         if new_abs.exists() && old.to_lowercase() != new.to_lowercase() {
             bail!("already exists: {new}");
@@ -918,11 +996,20 @@ impl Vault {
             }
         };
 
-        let rewrites: Vec<(String, String)> = self
-            .retarget(&moved)
-            .into_iter()
-            .map(|(_, path, text)| (path, text))
+        let mut rewrites = self.retarget(&moved);
+        // 索引を作った後に外部で変わっていたノートは、読み直してから書き換えを作り直す
+        let stale: Vec<String> = rewrites
+            .iter()
+            .map(|(orig, ..)| orig)
+            .filter(|p| self.disk_text(p).as_deref() != self.note(p).map(|n| n.text.as_str()))
+            .cloned()
             .collect();
+        if !stale.is_empty() {
+            for path in &stale {
+                self.reload(path);
+            }
+            rewrites = self.retarget(&moved);
+        }
 
         if let Some(parent) = new_abs.parent() {
             fs::create_dir_all(parent)?;
@@ -931,14 +1018,17 @@ impl Vault {
             .with_context(|| format!("failed to rename {old} -> {new}"))?;
         history::rename(&self.root, old, &new);
 
-        let mut updated = Vec::new();
-        for (path, text) in rewrites {
-            atomic_write(&self.root.join(&path), text.as_bytes())
-                .with_context(|| format!("failed to update links in {path}"))?;
-            updated.push(path);
+        // もう移動は済んでいるので、書けないノートがあっても残りは続ける
+        let mut out = Rewritten::default();
+        for (orig, path, text) in rewrites {
+            let before = self.note(&orig).map(|n| n.text.as_str());
+            match self.overwrite(&path, &text, before) {
+                Ok(()) => out.updated.push(path),
+                Err(e) => out.skipped.push((path, format!("{e:#}"))),
+            }
         }
         self.rescan();
-        Ok(updated)
+        Ok(out)
     }
 
     /// ノートやファイルの移動（`moved`: 旧パス → 新パス）に合わせて、リンクを書き換えた本文を作る。
@@ -1002,21 +1092,24 @@ impl Vault {
 
     /// `source` の本文を `target` の末尾に足し、`source` へのリンクを `target` に付け替える
     /// （ノートコンポーザーの「結合」）。`source` のファイルは消さないので、呼び出し側でゴミ箱へ移す。
-    /// 書き換えたノートのパスを返す。
-    pub fn merge(&mut self, source: &str, target: &str) -> Result<Vec<String>> {
+    pub fn merge(&mut self, source: &str, target: &str) -> Result<Rewritten> {
         if source == target {
             bail!("同じノートには結合できません");
         }
         let (Some(src), Some(dst)) = (self.notes.get(source), self.notes.get(target)) else {
             bail!("ノートが見つかりません");
         };
+        for note in [src, dst] {
+            if let Some(encoding) = note.encoding {
+                bail!("{}: {}", note.path, not_utf8(encoding));
+            }
+        }
         let target_text = dst.text.clone();
         let source_text = src.text.clone();
         let (source_path, target_path) = (source.to_string(), target.to_string());
         let moved = move |p: &str| (p == source_path).then(|| target_path.clone());
         let mut source_body = source_text;
         let mut target_body = target_text;
-        let mut updated = Vec::new();
         let mut others = Vec::new();
         for (orig, _, text) in self.retarget(&moved) {
             if orig == source {
@@ -1043,17 +1136,25 @@ impl Vault {
             merged.push('\n');
         }
         self.write_note(target, &merged)?;
-        updated.push(target.to_string());
-        for (path, text) in others {
-            self.write_note(&path, &text)?;
-            updated.push(path);
+        let mut out = self.write_all(others);
+        out.updated.insert(0, target.to_string());
+        Ok(out)
+    }
+
+    /// 複数のノートを保存する。書けないノートがあっても残りは続ける
+    fn write_all(&mut self, notes: Vec<(String, String)>) -> Rewritten {
+        let mut out = Rewritten::default();
+        for (path, text) in notes {
+            match self.write_note(&path, &text) {
+                Ok(()) => out.updated.push(path),
+                Err(e) => out.skipped.push((path, format!("{e:#}"))),
+            }
         }
-        Ok(updated)
+        out
     }
 
     /// タグを改名する。本文の `#古い` と `#古い/子`、frontmatterの tags を書き換える。
-    /// 書き換えたノートのパスを返す。
-    pub fn rename_tag(&mut self, old: &str, new: &str) -> Result<Vec<String>> {
+    pub fn rename_tag(&mut self, old: &str, new: &str) -> Result<Rewritten> {
         let old = old.trim().trim_start_matches('#');
         let new = new.trim().trim_start_matches('#');
         if old.is_empty() || new.is_empty() {
@@ -1122,12 +1223,7 @@ impl Vault {
                 changes.push((note.path.clone(), text));
             }
         }
-        let mut changed = Vec::new();
-        for (path, text) in changes {
-            self.write_note(&path, &text)?;
-            changed.push(path);
-        }
-        Ok(changed)
+        Ok(self.write_all(changes))
     }
 
     /// ディスクの状態に合わせて、変わったノートだけを読み直す（更新日時で判定）。
@@ -1238,13 +1334,13 @@ impl Vault {
     }
 
     /// すべてのノートでプロパティの名前を変える（`skip` が true のノートは除く。開いているノートなど）。
-    /// 変えたノートと、変えられなかったノート（理由つき）を返す。型の指定（`types.json`）も移す
+    /// 型の指定（`types.json`）も移す
     pub fn rename_property(
         &mut self,
         old: &str,
         new: &str,
         skip: &dyn Fn(&str) -> bool,
-    ) -> Result<PropertyRename> {
+    ) -> Result<Rewritten> {
         crate::props::check_key(new).map_err(|e| anyhow::anyhow!(e))?;
         let targets: Vec<(String, String)> = self
             .notes
@@ -1255,25 +1351,24 @@ impl Vault {
             })
             .map(|n| (n.path.clone(), n.text.clone()))
             .collect();
-        let mut done = Vec::new();
+        let mut changes = Vec::new();
         let mut failed = Vec::new();
         for (path, text) in targets {
             match crate::props::rename(&text, old, new) {
-                Ok(out) => match self.write_note(&path, &out) {
-                    Ok(()) => done.push(path),
-                    Err(e) => failed.push((path, format!("{e:#}"))),
-                },
+                Ok(text) => changes.push((path, text)),
                 Err(why) => failed.push((path, why)),
             }
         }
-        done.sort();
-        failed.sort();
+        let mut out = self.write_all(changes);
+        out.skipped.extend(failed);
+        out.updated.sort();
+        out.skipped.sort();
         // 型の指定を新しい名前に移す（新しい名前に指定が無いときだけ）
         let types = self.property_types();
         if let (Some(&ty), None) = (types.get(old), types.get(new.trim())) {
             self.set_property_type(new.trim(), ty)?;
         }
-        Ok((done, failed))
+        Ok(out)
     }
 
     /// vault のノートで使われているプロパティの名前（多い順）
@@ -1411,6 +1506,88 @@ impl Vault {
 mod tests {
     use super::*;
 
+    /// 「日本語 #tag [[a]]」（Shift_JIS）。`[x](a.md)` とプロパティも持つ
+    fn sjis() -> Vec<u8> {
+        let mut b = b"---\nstat: x\n---\n".to_vec();
+        b.extend([0x93, 0xfa, 0x96, 0x7b, 0x8c, 0xea]);
+        b.extend(b" #tag [[a]] [x](a.md)\n");
+        b
+    }
+
+    fn vault_with_sjis() -> (tempfile::TempDir, Vault) {
+        let (d, _) = vault(&[("a.md", "A\n"), ("b.md", "[[a]] #tag\n")]);
+        fs::write(d.path().join("s.md"), sjis()).unwrap();
+        let v = Vault::open(d.path()).unwrap();
+        (d, v)
+    }
+
+    #[test]
+    fn never_rewrites_notes_that_are_not_utf8() {
+        let (d, mut v) = vault_with_sjis();
+        let same = |rel: &str| assert_eq!(fs::read(d.path().join(rel)).unwrap(), sjis());
+        // 読むのは正しい文字で読め、検索やリンクにも使える
+        let note = v.note("s.md").unwrap();
+        assert!(note.text.contains("日本語"), "{}", note.text);
+        assert_eq!(note.encoding, Some("Shift_JIS"));
+        assert_eq!(v.backlinks("a.md").len(), 2);
+
+        // 直接の保存
+        assert!(v.write_note("s.md", "x").is_err());
+        same("s.md");
+        // 改名でのリンクの書き換え: ほかのノートは直し、飛ばしたものを知らせる
+        let r = v.rename("a.md", "c").unwrap();
+        assert_eq!(r.updated, ["b.md"]);
+        assert_eq!(r.skipped.len(), 1);
+        assert_eq!(r.skipped[0].0, "s.md");
+        same("s.md");
+        // タグとプロパティの改名
+        let r = v.rename_tag("tag", "label").unwrap();
+        assert_eq!((r.updated.len(), r.skipped.len()), (1, 1));
+        let r = v.rename_property("stat", "status", &|_| false).unwrap();
+        assert_eq!((r.updated.len(), r.skipped.len()), (0, 1));
+        // 結合は、元でも先でもしない
+        assert!(v.merge("s.md", "b.md").is_err());
+        assert!(v.merge("b.md", "s.md").is_err());
+        same("s.md");
+        // ノート自身の移動は、中身に触れないのでできる
+        v.rename("s.md", "sub/s.md").unwrap();
+        same("sub/s.md");
+    }
+
+    #[test]
+    fn converts_to_utf8_and_keeps_the_original() {
+        let (d, mut v) = vault_with_sjis();
+        assert!(v.to_utf8("a.md", None).is_err());
+        assert!(v.to_utf8("s.md", Some("なにか")).is_err());
+        let c = v.to_utf8("s.md", None).unwrap();
+        assert_eq!((c.encoding.as_str(), c.lossy), ("Shift_JIS", false));
+        assert_eq!(fs::read(&c.backup).unwrap(), sjis());
+        assert!(d.path().join("s.md").exists());
+        let text = fs::read_to_string(d.path().join("s.md")).unwrap();
+        assert!(text.contains("日本語 #tag"));
+        // 変換した後は、ふつうに書ける。元の写しは、履歴の一覧には出さず、整理でも消さない
+        assert_eq!(v.note("s.md").unwrap().encoding, None);
+        v.history_limits.versions = 1;
+        v.write_note("s.md", "1").unwrap();
+        v.write_note("s.md", "2").unwrap();
+        assert_eq!(history::list(d.path(), "s.md").len(), 1);
+        assert!(c.backup.exists());
+    }
+
+    #[test]
+    fn rename_keeps_history_and_external_changes() {
+        let (d, mut v) = vault(&[("a.md", "A\n"), ("b.md", "old [[a]]\n")]);
+        // 索引を作った後に、外部で書き換えられた
+        fs::write(d.path().join("b.md"), "new [[a]] more\n").unwrap();
+        let r = v.rename("a.md", "c").unwrap();
+        assert_eq!(r.updated, ["b.md"]);
+        assert_eq!(v.note("b.md").unwrap().text, "new [[c]] more\n");
+        // 書き換える前の内容が、履歴に残る
+        let versions = history::list(d.path(), "b.md");
+        assert_eq!(versions.len(), 1);
+        assert_eq!(versions[0].read().unwrap(), "new [[a]] more\n");
+    }
+
     fn vault(files: &[(&str, &str)]) -> (tempfile::TempDir, Vault) {
         let dir = tempfile::tempdir().unwrap();
         for (path, text) in files {
@@ -1529,7 +1706,7 @@ mod tests {
         );
         let mut v = Vault::open(dir.path()).unwrap();
         let updated = v.merge("a/src.md", "b/target.md").unwrap();
-        assert_eq!(updated, ["b/target.md", "other.md"]);
+        assert_eq!(updated.updated, ["b/target.md", "other.md"]);
         let target = fs::read_to_string(dir.path().join("b/target.md")).unwrap();
         // 結合元の frontmatter は外し、相対パスのリンクは結合先の場所から直す
         assert_eq!(
@@ -1557,7 +1734,7 @@ mod tests {
             ("pic.png", ""),
         ]);
         let updated = v.rename("notes/old.md", "archive/New Name").unwrap();
-        assert_eq!(updated, ["a.md"]);
+        assert_eq!(updated.updated, ["a.md"]);
         let a = fs::read_to_string(d.path().join("a.md")).unwrap();
         assert_eq!(
             a,
@@ -1638,7 +1815,7 @@ mod tests {
             ("c.md", "#other"),
         ]);
         let changed = v.rename_tag("#proj", "work").unwrap();
-        assert_eq!(changed, ["a.md", "b.md"]);
+        assert_eq!(changed.updated, ["a.md", "b.md"]);
         assert_eq!(
             v.note("a.md").unwrap().text,
             "---\ntags:\n  - work\n  - other\n---\n#work と #work/sub と #project と `#proj`"
@@ -1747,7 +1924,10 @@ mod tests {
         let mut v = Vault::open(dir.path()).unwrap();
         v.set_property_type("stat", crate::props::PropType::Text)
             .unwrap();
-        let (done, failed) = v
+        let Rewritten {
+            updated: done,
+            skipped: failed,
+        } = v
             .rename_property("stat", "status", &|p: &str| p == "c.md")
             .unwrap();
         assert_eq!(done, ["a.md"]);

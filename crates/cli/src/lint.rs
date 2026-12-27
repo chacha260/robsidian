@@ -32,6 +32,17 @@ pub fn run(vault: &Vault, orphans: bool) -> Vec<Issue> {
             .push(&note.path);
     }
     for note in vault.notes() {
+        if let Some(encoding) = note.encoding {
+            issues.push(Issue {
+                path: note.path.clone(),
+                line: 0,
+                level: Level::Warning,
+                code: "not-utf8",
+                message: format!(
+                    "UTF-8 ではありません（{encoding} と推定）。書き換えられないので、`rob to-utf8` で変換してください"
+                ),
+            });
+        }
         for link in &note.parsed.links {
             let resolved = vault.resolve(&link.target, &note.path);
             let file = vault.resolve_file(&link.target, &note.path);
@@ -97,6 +108,18 @@ pub fn run(vault: &Vault, orphans: bool) -> Vec<Issue> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reports_notes_that_are_not_utf8() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("s.md"), b"\x93\xfa\x96\x7b\x8c\xea\n").unwrap();
+        let issues = run(&Vault::open(dir.path()).unwrap(), false);
+        assert_eq!(issues.len(), 1);
+        assert_eq!(
+            (issues[0].code, issues[0].level),
+            ("not-utf8", Level::Warning)
+        );
+    }
 
     #[test]
     fn finds_problems() {

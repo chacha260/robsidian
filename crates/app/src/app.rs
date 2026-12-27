@@ -387,6 +387,14 @@ enum Dialog {
     SaveLayout {
         name: String,
     },
+    /// UTF-8 でないノートを変換する
+    ToUtf8 {
+        path: String,
+        /// 元の文字コード（選び直せる）
+        encoding: &'static str,
+        /// その文字コードで読んだ結果: (文字コード, 先頭の部分, 読めない文字があるか)
+        preview: Option<(&'static str, String, bool)>,
+    },
 }
 
 /// 組版結果を使い回せる条件: (文字サイズ, ダーク, Live Preview, カーソルの文字範囲, 画像の最大幅)
@@ -399,6 +407,8 @@ struct Tab {
     base: String,
     /// 未保存の編集中に外部で書き換えられたときの、ディスク側の内容
     conflict: Option<String>,
+    /// UTF-8 でないファイルの文字コード。あるあいだは読み取り専用（core が書き込みを断る）
+    encoding: Option<&'static str>,
     dirty: bool,
     edited_at: Option<Instant>,
     version: u64,
@@ -450,6 +460,7 @@ impl Tab {
             base: text.clone(),
             text,
             conflict: None,
+            encoding: None,
             dirty: false,
             edited_at: None,
             version: 0,
@@ -466,6 +477,20 @@ impl Tab {
             plugin_edit: None,
             footnotes: None,
         }
+    }
+
+    /// 読み取り専用のノートが書き換わっていたら、元の本文に戻す。戻したら true。
+    /// 本文を変える所は多い（コマンド・プラグイン・チェックボックスなど）ので、漏れなくここで受け止める。
+    /// 競合しているときは、読み取り専用になる前からの編集なので残す
+    fn revert_read_only(&mut self) -> bool {
+        if self.encoding.is_none() || !self.dirty || self.conflict.is_some() {
+            return false;
+        }
+        self.set_text(self.base.clone());
+        self.cursor = 0;
+        self.dirty = false;
+        self.edited_at = None;
+        true
     }
 
     fn title(&self) -> &str {
@@ -971,7 +996,11 @@ impl App {
         let before = self.tabs.len();
         self.tabs.retain_mut(|tab| match vault.note(&tab.path) {
             Some(note) => {
-                if note.text == tab.text {
+                tab.encoding = note.encoding;
+                if tab.dirty && note.encoding.is_some() {
+                    // 編集中に、外部で UTF-8 でないファイルになった。編集は残して選んでもらう
+                    tab.conflict = Some(note.text.clone());
+                } else if note.text == tab.text {
                     // 外部で同じ内容になった（または自分の保存が反映された）
                     tab.base.clone_from(&note.text);
                     tab.conflict = None;
@@ -996,6 +1025,10 @@ impl App {
             return;
         };
         if !tab.dirty {
+            return;
+        }
+        if tab.revert_read_only() {
+            self.toast(READ_ONLY);
             return;
         }
         if tab.conflict.is_some() {
@@ -1045,6 +1078,14 @@ impl App {
     }
 
     fn autosave(&mut self, ctx: &egui::Context) {
+        // 読み取り専用のノートは、保存を待たずにすぐ戻す
+        let mut reverted = false;
+        for tab in &mut self.tabs {
+            reverted |= tab.revert_read_only();
+        }
+        if reverted {
+            self.toast(READ_ONLY);
+        }
         for i in 0..self.tabs.len() {
             if let Some(at) = self.tabs[i].edited_at {
                 let delay = Duration::from_secs_f32(self.cfg.autosave_secs.clamp(0.3, 60.0));
@@ -1071,8 +1112,9 @@ impl App {
                     self.toast(format!("ノートが見つかりません: {path}"));
                     return;
                 };
-                self.tabs
-                    .push(Tab::new(path.to_string(), note.text.clone()));
+                let mut tab = Tab::new(path.to_string(), note.text.clone());
+                tab.encoding = note.encoding;
+                self.tabs.push(tab);
                 self.tabs.len() - 1
             }
         };
@@ -1418,7 +1460,7 @@ impl App {
             return;
         };
         match vault.rename(old, new) {
-            Ok(updated) => {
+            Ok(done) => {
                 self.generation += 1;
                 let new = new.trim().trim_matches('/');
                 for tab in &mut self.tabs {
@@ -1447,8 +1489,16 @@ impl App {
                 }
                 self.save_workspace();
                 self.sync_tabs();
-                if !updated.is_empty() {
-                    self.toast(format!("{}件のノートのリンクを更新しました", updated.len()));
+                let mut msg = Vec::new();
+                if !done.updated.is_empty() {
+                    msg.push(format!(
+                        "{}件のノートのリンクを更新しました",
+                        done.updated.len()
+                    ));
+                }
+                msg.extend(skipped_message(&done.skipped));
+                if !msg.is_empty() {
+                    self.toast(msg.join("\n"));
                 }
             }
             Err(e) => self.toast(format!("改名できません: {e:#}")),
@@ -2119,6 +2169,9 @@ impl App {
                 "path": self.tabs[i].path,
                 "text": self.tabs[i].text,
             })),
+            ("vault/write", Some(i)) if self.tabs[i].encoding.is_some() => {
+                Err(anyhow::anyhow!("{}: {READ_ONLY}", self.tabs[i].path))
+            }
             ("vault/write", Some(i)) => match call.params.get("text").and_then(|v| v.as_str()) {
                 Some(text) => {
                     let tab = &mut self.tabs[i];
@@ -2492,6 +2545,9 @@ impl App {
         self.history = None;
         if let history_view::Outcome::Restore(text) = outcome {
             self.open_note(&path, None);
+            if self.refuse_read_only(&path) {
+                return;
+            }
             if let Some(tab) = self.tabs.iter_mut().find(|t| t.path == path) {
                 // 通常の編集と同じ扱いにする（自動保存され、上書き前の内容は履歴に残る）
                 tab.set_text(text);
@@ -2499,6 +2555,42 @@ impl App {
                 tab.edited_at = Some(Instant::now());
                 self.toast("履歴の版に戻しました");
             }
+        }
+    }
+
+    /// UTF-8 でないノートを開いているとき、読み取り専用であることと変換のボタンを出す。
+    fn encoding_banner(&mut self, ui: &mut egui::Ui) {
+        let Some((path, encoding)) = self
+            .tabs
+            .get(self.active)
+            .and_then(|t| Some((t.path.clone(), t.encoding?)))
+        else {
+            return;
+        };
+        let colors = self.theme.colors(self.cfg.dark);
+        let mut convert = false;
+        egui::Frame::NONE
+            .fill(colors.warn_bg)
+            .inner_margin(egui::Margin::symmetric(12, 8))
+            .corner_radius(4.0)
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                let title = if encoding == "UTF-8" {
+                    "このノートには、UTF-8 として読めない部分があります。読み取り専用で開いています。".to_string()
+                } else {
+                    format!("このノートは UTF-8 ではありません（{encoding} と推定）。読み取り専用で開いています。")
+                };
+                ui.label(RichText::new(title).strong());
+                ui.weak("文字が壊れないように、編集も、改名に合わせたリンクの書き換えもしません。編集するには UTF-8 に変換してください。");
+                convert = ui.button("UTF-8 に変換…").clicked();
+            });
+        ui.add_space(4.0);
+        if convert {
+            self.dialog = Some(Dialog::ToUtf8 {
+                path,
+                encoding,
+                preview: None,
+            });
         }
     }
 
@@ -2557,9 +2649,21 @@ impl App {
                 tab.conflict = None;
             }
             1 => {
-                tab.base = disk;
+                tab.base.clone_from(&disk);
                 tab.conflict = None;
+                // UTF-8 でないファイルは core が上書きを断る。編集が消えないよう、競合のままにする
+                if tab.encoding.is_some() {
+                    tab.conflict = Some(disk);
+                    self.toast(
+                        "UTF-8 ではないファイルは上書きできません。先に UTF-8 に変換してください",
+                    );
+                    return;
+                }
                 self.save_tab(idx);
+                if let Some(tab) = self.tabs.get_mut(idx).filter(|t| t.dirty) {
+                    // 保存できなかった
+                    tab.conflict.get_or_insert(disk);
+                }
             }
             2 => {
                 let stem = tab.path.strip_suffix(".md").unwrap_or(&tab.path);
@@ -2592,11 +2696,27 @@ impl App {
         }
     }
 
+    /// 開いているノートが読み取り専用（UTF-8 でない）なら、知らせて true を返す。
+    /// ファイルを作るなど、本文を戻すだけでは済まない操作の前に確かめる
+    fn refuse_read_only(&mut self, path: &str) -> bool {
+        let read_only = self
+            .tabs
+            .iter()
+            .any(|t| t.path == path && t.encoding.is_some());
+        if read_only {
+            self.toast(READ_ONLY);
+        }
+        read_only
+    }
+
     /// クリップボードの画像を添付フォルダにPNGで保存し、カーソル位置に埋め込む。
     fn paste_image(&mut self, image: &egui::ColorImage) {
         let Some(path) = self.current().map(|t| t.path.clone()) else {
             return;
         };
+        if self.refuse_read_only(&path) {
+            return;
+        }
         let Some(vault) = self.vault.as_mut() else {
             return;
         };
@@ -2664,7 +2784,10 @@ impl App {
         if self.current().map(|t| t.path.as_str()) != Some(note.as_str()) {
             self.open_note(&note, None);
         }
-        if self.current().map(|t| t.path.as_str()) == Some(note.as_str()) {
+        if self
+            .current()
+            .is_some_and(|t| t.path == note && t.encoding.is_none())
+        {
             self.insert_at_cursor(&format!("![[{shown}]]"));
         } else {
             self.toast(format!("録音を保存しました: {rel}"));
@@ -2686,6 +2809,10 @@ impl App {
         let (mut done, mut skipped) = (0, 0);
         for m in sorted {
             if let Some(tab) = self.tabs.iter_mut().find(|t| t.path == m.source) {
+                if tab.encoding.is_some() {
+                    skipped += 1;
+                    continue;
+                }
                 match vault.link_mention_text(&tab.text, m, target) {
                     Some(new) => {
                         tab.set_text(new);
@@ -2715,7 +2842,7 @@ impl App {
         self.toast(if skipped == 0 {
             format!("{done}件をリンクにしました")
         } else {
-            format!("{done}件をリンクにしました（本文が変わっていた{skipped}件は飛ばしました）")
+            format!("{done}件をリンクにしました（本文が変わっていた・書き込めない{skipped}件は飛ばしました）")
         });
     }
 
@@ -2778,6 +2905,11 @@ impl App {
     }
 
     fn replace_current(&mut self, ctx: &egui::Context) {
+        if let Some(path) = self.current().map(|t| t.path.clone()) {
+            if self.refuse_read_only(&path) {
+                return;
+            }
+        }
         self.refresh_find();
         let (Some(bar), Some(tab)) = (self.find.as_mut(), self.tabs.get_mut(self.active)) else {
             return;
@@ -2806,6 +2938,11 @@ impl App {
     }
 
     fn replace_all(&mut self, ctx: &egui::Context) {
+        if let Some(path) = self.current().map(|t| t.path.clone()) {
+            if self.refuse_read_only(&path) {
+                return;
+            }
+        }
         let (Some(bar), Some(tab)) = (self.find.as_mut(), self.tabs.get_mut(self.active)) else {
             return;
         };
@@ -3140,6 +3277,10 @@ impl App {
             if !has {
                 continue;
             }
+            if tab.encoding.is_some() {
+                failed.push((tab.path.clone(), READ_ONLY.to_string()));
+                continue;
+            }
             match robsidian_core::props::rename(&tab.text, old, new) {
                 Ok(text) => {
                     let cursor = tab.cursor.min(text.len());
@@ -3158,9 +3299,9 @@ impl App {
             return;
         };
         match vault.rename_property(old, new, &|p: &str| open.iter().any(|o| o == p)) {
-            Ok((written, more_failed)) => {
-                done += written.len();
-                failed.extend(more_failed);
+            Ok(r) => {
+                done += r.updated.len();
+                failed.extend(r.skipped);
             }
             Err(e) => return self.toast(format!("名前を変えられません: {e:#}")),
         }
@@ -4688,6 +4829,7 @@ impl App {
         }
         self.active = self.active.min(self.tabs.len() - 1);
         self.conflict_banner(ui);
+        self.encoding_banner(ui);
         if self.cfg.view_mode != ViewMode::Preview {
             self.find_bar(ui);
         }
@@ -4852,8 +4994,10 @@ impl App {
         }
 
         let mut scroll_to_cursor: Option<CCursor> = None;
+        // UTF-8 でないノートは、選択とコピーだけできる
+        let read_only = tab.encoding.is_some() && tab.conflict.is_none();
         // ---- Vimキーバインド ----
-        let vim_on = cfg.vim;
+        let vim_on = cfg.vim && !read_only;
         if vim_state.helix != cfg.helix {
             // 流派を切り替えたら、途中のキーや選択を捨てる
             *vim_state = Vim::default();
@@ -4976,7 +5120,7 @@ impl App {
 
         // ---- 編集補助（リストの継続、インデント、チェックボックス、強調、括弧、貼り付け） ----
         let popup_open = completion.as_ref().is_some_and(|c| !c.items.is_empty());
-        let helpers = !vim_on || vim_state.mode == vim::Mode::Insert;
+        let helpers = !read_only && (!vim_on || vim_state.mode == vim::Mode::Insert);
         if helpers && ctx.memory(|m| m.has_focus(id)) && !popup_open && !*ime_composing {
             let mut state = TextEdit::load_state(&ctx, id).unwrap_or_default();
             let range = state.cursor.char_range();
@@ -5282,7 +5426,10 @@ impl App {
                                     ui.visuals_mut().text_cursor.stroke.width = 0.0;
                                 }
                                 let _t = crate::profile::span("editor.textedit");
-                                let output = TextEdit::multiline(text)
+                                let mut fixed = text.as_str();
+                                let buffer: &mut dyn egui::TextBuffer =
+                                    if read_only { &mut fixed } else { text };
+                                let output = TextEdit::multiline(buffer)
                                     .id(id)
                                     .frame(egui::Frame::NONE)
                                     .desired_width(f32::INFINITY)
@@ -6799,6 +6946,9 @@ impl App {
         name: &str,
         ctx: &egui::Context,
     ) {
+        if self.refuse_read_only(path) {
+            return;
+        }
         let Some(tab) = self.tabs.iter().find(|t| t.path == path) else {
             return;
         };
@@ -6848,7 +6998,7 @@ impl App {
         let Some(vault) = self.vault.as_mut() else {
             return;
         };
-        let updated = match vault.merge(source, target) {
+        let done = match vault.merge(source, target) {
             Ok(u) => u,
             Err(e) => return self.toast(format!("結合できません: {e:#}")),
         };
@@ -6861,15 +7011,20 @@ impl App {
         self.save_workspace();
         self.sync_tabs();
         self.open_note(target, None);
-        let links = updated.len().saturating_sub(1);
+        let links = done.updated.len().saturating_sub(1);
         if let Err(e) = trashed {
             return self.toast(format!("結合しましたが、結合元をゴミ箱へ移せません: {e}"));
         }
-        self.toast(format!(
+        let mut msg = format!(
             "「{}」を「{}」に結合しました（リンクを{links}件のノートで付け替え、結合元はゴミ箱へ）",
             file_name(source).trim_end_matches(".md"),
             file_name(target).trim_end_matches(".md"),
-        ));
+        );
+        if let Some(skipped) = skipped_message(&done.skipped) {
+            msg.push('\n');
+            msg.push_str(&skipped);
+        }
+        self.toast(msg);
     }
 
     /// 保存したワークスペースを開く（今のタブは閉じる）。
@@ -6913,6 +7068,7 @@ impl App {
     }
 
     fn dialog_ui(&mut self, ctx: &egui::Context) {
+        let vault_root = self.vault.as_ref().map(|v| v.root().to_path_buf());
         let Some(dialog) = self.dialog.as_mut() else {
             return;
         };
@@ -6988,6 +7144,49 @@ impl App {
                     input(ui, "ワークスペースを保存", "名前（同じ名前なら上書き）", name);
                     ui.weak("開いているタブと、左右の分割の配置を保存します");
                 }
+                Dialog::ToUtf8 {
+                    path,
+                    encoding,
+                    preview,
+                } => {
+                    ui.heading("UTF-8 に変換");
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        ui.label("元の文字コード");
+                        egui::ComboBox::from_id_salt("to-utf8")
+                            .selected_text(*encoding)
+                            .show_ui(ui, |ui| {
+                                for name in robsidian_core::encoding::CHOICES {
+                                    ui.selectable_value(encoding, name, *name);
+                                }
+                            });
+                    });
+                    if preview.as_ref().is_none_or(|(e, ..)| e != encoding) {
+                        let bytes = vault_root
+                            .as_ref()
+                            .and_then(|root| std::fs::read(root.join(&*path)).ok())
+                            .unwrap_or_default();
+                        let (text, lossy) = robsidian_core::encoding::decode_as(&bytes, encoding)
+                            .unwrap_or_default();
+                        *preview = Some((*encoding, text.chars().take(2000).collect(), lossy));
+                    }
+                    ui.weak("下の文字が正しく読めることを確かめてください。");
+                    if let Some((_, text, lossy)) = preview {
+                        egui::Frame::group(ui.style()).show(ui, |ui| {
+                            ScrollArea::vertical()
+                                .max_height(220.0)
+                                .auto_shrink([false, true])
+                                .show(ui, |ui| ui.label(text.as_str()));
+                        });
+                        if *lossy {
+                            ui.colored_label(
+                                ui.visuals().warn_fg_color,
+                                "この文字コードでは読めない文字があり、� に置き換わります。",
+                            );
+                        }
+                    }
+                    ui.weak("元のファイルの写しを .robsidian/history に残してから変換します。");
+                }
             }
             ui.add_space(10.0);
             ui.horizontal(|ui| {
@@ -7047,6 +7246,23 @@ impl App {
                 }
             }
             Some(Dialog::Merge { source, target }) => self.merge(&source, &target),
+            Some(Dialog::ToUtf8 { path, encoding, .. }) => {
+                let Some(vault) = self.vault.as_mut() else {
+                    return;
+                };
+                match vault.to_utf8(&path, Some(encoding)) {
+                    Ok(done) => {
+                        self.generation += 1;
+                        self.git.mark_stale();
+                        self.sync_tabs();
+                        let name = done.backup.display();
+                        self.toast(format!(
+                            "UTF-8 に変換しました（元のファイルの写し: {name}）"
+                        ));
+                    }
+                    Err(e) => self.toast(format!("変換できません: {e:#}")),
+                }
+            }
             Some(Dialog::SaveLayout { name }) if !name.trim().is_empty() => {
                 let name = name.trim().to_string();
                 let layout = workspace::Layout {
@@ -7220,6 +7436,19 @@ fn editor_id_in(path: &str, pane: usize) -> egui::Id {
 /// ペインの間でタブをドラッグするときの荷物（ノート, 元のペイン）
 #[derive(Clone)]
 struct TabDrag(String, usize);
+
+/// 読み取り専用のノートを変えようとしたときの知らせ
+const READ_ONLY: &str = "UTF-8 ではないノートは編集できません。先に UTF-8 に変換してください";
+
+/// まとめての書き換えで飛ばしたノートの知らせ
+fn skipped_message(skipped: &[(String, String)]) -> Option<String> {
+    let (path, why) = skipped.first()?;
+    Some(format!(
+        "{}件のノートは書き換えられませんでした: {path}{}（{why}）",
+        skipped.len(),
+        if skipped.len() > 1 { " ほか" } else { "" }
+    ))
+}
 
 /// エディタの本文を書き換え、変更前の状態を「元に戻す」の履歴に積み、選択範囲を設定する。
 fn replace_text_undoable(
