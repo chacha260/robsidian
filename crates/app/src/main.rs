@@ -4,6 +4,7 @@
 mod app;
 mod base_view;
 mod canvas_view;
+mod commands;
 mod config;
 mod edit;
 mod editor;

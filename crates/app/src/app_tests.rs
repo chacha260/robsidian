@@ -4,6 +4,7 @@
 //! タブ・ファイルの中身。
 
 use super::*;
+use crate::commands::{CTRL, CTRL_SHIFT};
 use egui_kittest::{kittest::Queryable, Harness};
 
 struct Ui {
