@@ -3,7 +3,6 @@
 //! 出力は1行1件のプレーンテキスト（`--json` でJSON）なので、
 //! fzf / xargs / jq / nushell などにそのままパイプできる。
 
-mod export;
 mod lint;
 mod mcp;
 mod serve;
@@ -38,7 +37,7 @@ enum Cmd {
         #[arg(short = 'n', long, default_value_t = 20)]
         limit: usize,
     },
-    /// 全文検索（空白区切りAND、"フレーズ"、tag:名前、path:文字列）
+    /// 全文検索（空白区切りAND、OR、-除外、( )、"フレーズ"、/正規表現/、tag:名前、file:文字列、line:(…) など）
     Search {
         query: Vec<String>,
         #[arg(short = 'n', long, default_value_t = 50)]
@@ -112,20 +111,32 @@ enum Cmd {
         /// 孤立ノートも警告する
         #[arg(long)]
         orphans: bool,
+        /// どこからも使われていない添付ファイルも警告する
+        #[arg(long)]
+        unused_files: bool,
         /// 警告もエラーとして扱う（終了コード1にする）
         #[arg(long)]
         strict: bool,
     },
-    /// vaultを静的なHTMLサイトとして書き出す
+    /// vaultを静的なHTMLサイトとして書き出す（`--note` なら、1つのノートを1つのHTMLファイルに）
     Export {
-        /// 書き出し先のフォルダ
+        /// 書き出し先のフォルダ（`--note` のときはファイル）
         out: PathBuf,
-        /// 空でないフォルダにも書き出す
+        /// 空でないフォルダや、すでにあるファイルにも書き出す
         #[arg(long)]
         force: bool,
+        /// このノートだけを、画像も入れた1つのHTMLファイルにする（ブラウザで開いて印刷できる）
+        #[arg(long)]
+        note: Option<String>,
     },
     /// タグを改名する（本文の #タグ と子タグ、frontmatterの tags）
     TagRename { old: String, new: String },
+    /// 見出しを改名し、その見出しへのリンクを追従させる
+    HeadingRename {
+        note: String,
+        old: String,
+        new: String,
+    },
     /// UTF-8 でないノート（Shift_JIS など）を UTF-8 に変換する。元のファイルの写しを残す
     ToUtf8 {
         note: String,
@@ -307,8 +318,48 @@ fn print_query(vault: &Vault, query: &str, out: &mut Out) -> Result<()> {
     Ok(())
 }
 
+/// 検索条件の `-語`（除外）が、オプションと間違われないようにする目印
+const EXCLUDE: char = '\u{1}';
+
+/// `rob search 魚 -猫` の `-猫` を、そのまま検索条件として渡す。決まったオプション（`-n` など）と
+/// `--` で始まるもの、`--` より後ろには触らない
+fn keep_exclusions(args: Vec<std::ffi::OsString>) -> Vec<std::ffi::OsString> {
+    let mut command = false;
+    let mut raw = false;
+    args.into_iter()
+        .map(|a| {
+            let Some(s) = a.to_str() else { return a };
+            command |= matches!(s, "search" | "query" | "tasks");
+            raw |= s == "--";
+            let option = s.starts_with("--")
+                || matches!(s, "-" | "-n" | "-v" | "-h" | "-a" | "-V")
+                || s.strip_prefix("-n")
+                    .is_some_and(|r| r.trim_start_matches('=').parse::<usize>().is_ok());
+            if command && !raw && s.starts_with('-') && !option {
+                return format!("{EXCLUDE}{s}").into();
+            }
+            a
+        })
+        .collect()
+}
+
+/// 検索条件の引数を1つにつなげる
+fn join_query(query: &[String]) -> String {
+    query.join(" ").replace(EXCLUDE, "")
+}
+
+/// タスクの状態の条件を足す。条件に `task:` があれば、それに任せる
+fn task_query(status: &str, query: &str) -> String {
+    if query.contains("task:") {
+        query.to_string()
+    } else {
+        // `A OR B` も、まとめて絞り込みにかける
+        format!("{status} ({query})")
+    }
+}
+
 fn main() {
-    let cli = Cli::parse();
+    let cli = Cli::parse_from(keep_exclusions(std::env::args_os().collect()));
     if let Err(e) = run(cli) {
         // `rob list | head` のようにパイプ先が先に閉じたのはエラー扱いしない
         if e.downcast_ref::<std::io::Error>()
@@ -332,7 +383,11 @@ fn run(cli: Cli) -> Result<()> {
         Cmd::List => out.lines(vault.notes().map(|n| &n.path))?,
         Cmd::Find { query, limit } => out.lines(search::fuzzy(&vault, &query, limit))?,
         Cmd::Search { query, limit } => {
-            let hits = search::search(&vault, &query.join(" "), limit);
+            let query = join_query(&query);
+            for e in search::query_errors(&query) {
+                eprintln!("rob: 解釈できない条件を無視しました: {e}");
+            }
+            let hits = search::search(&vault, &query, limit);
             if out.json {
                 out.value(&serde_json::to_value(&hits)?)?;
             } else {
@@ -417,10 +472,10 @@ fn run(cli: Cli) -> Result<()> {
             } else {
                 "task:todo"
             };
-            let q = format!("{status} {}", query.join(" "));
+            let q = task_query(status, &join_query(&query));
             print_query(&vault, &q, &mut out)?;
         }
-        Cmd::Query { query } => print_query(&vault, &query.join(" "), &mut out)?,
+        Cmd::Query { query } => print_query(&vault, &join_query(&query), &mut out)?,
         Cmd::Links { note } => {
             let rel = note_arg(&vault, &note)?;
             let links = vault.outgoing(&rel);
@@ -549,8 +604,15 @@ fn run(cli: Cli) -> Result<()> {
                 }
             }
         }
-        Cmd::Lint { orphans, strict } => {
-            let issues = lint::run(&vault, orphans);
+        Cmd::Lint {
+            orphans,
+            unused_files,
+            strict,
+        } => {
+            let mut issues = lint::run(&vault, orphans);
+            if unused_files {
+                issues.extend(lint::unused_files(&vault));
+            }
             let errors = issues
                 .iter()
                 .filter(|i| i.level == lint::Level::Error)
@@ -577,12 +639,44 @@ fn run(cli: Cli) -> Result<()> {
                 std::process::exit(1);
             }
         }
-        Cmd::Export { out: dest, force } => {
-            let n = export::run(&vault, &dest, force)?;
+        Cmd::Export {
+            out: dest,
+            force,
+            note: Some(note),
+        } => {
+            let rel = note_arg(&vault, &note)?;
+            if dest.exists() && !force {
+                bail!(
+                    "{} はすでにあります（上書きするなら --force）",
+                    dest.display()
+                );
+            }
+            let html = robsidian_core::export::single(&vault, &rel)?;
+            std::fs::write(&dest, html)
+                .with_context(|| format!("failed to write {}", dest.display()))?;
+            eprintln!("{rel} を {} に書き出しました", dest.display());
+        }
+        Cmd::Export {
+            out: dest,
+            force,
+            note: None,
+        } => {
+            let n = robsidian_core::export::run(&vault, &dest, force)?;
             eprintln!("{n}ページを {} に書き出しました", dest.display());
         }
         Cmd::TagRename { old, new } => {
             let done = vault.rename_tag(&old, &new)?;
+            eprintln!("{}件のノートを書き換えました", done.updated.len());
+            print_skipped(&done.skipped);
+            out.lines(done.updated)?;
+        }
+        Cmd::HeadingRename { note, old, new } => {
+            let rel = note_arg(&vault, &note)?;
+            let headings = &vault.note(&rel).context("not found")?.parsed.headings;
+            let i = robsidian_core::block::find_heading(headings, &old)
+                .with_context(|| format!("見出しがありません: {old}"))?;
+            let line = headings[i].line;
+            let done = vault.rename_heading(&rel, line, &new)?;
             eprintln!("{}件のノートを書き換えました", done.updated.len());
             print_skipped(&done.skipped);
             out.lines(done.updated)?;
@@ -860,4 +954,32 @@ fn snapshot_message() -> String {
         "スナップショット {}",
         chrono::Local::now().format("%Y-%m-%d %H:%M")
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exclusions_are_not_options() {
+        let query = |args: &[&str]| {
+            let args = args.iter().map(Into::into).collect();
+            let cli = Cli::try_parse_from(keep_exclusions(args)).unwrap();
+            match cli.cmd {
+                Cmd::Search { query, limit } => (join_query(&query), limit),
+                _ => panic!(),
+            }
+        };
+        assert_eq!(
+            query(&["rob", "search", "魚", "-猫"]),
+            ("魚 -猫".into(), 50)
+        );
+        assert_eq!(
+            query(&["rob", "search", "-猫", "-n", "3", "魚"]),
+            ("-猫 魚".into(), 3)
+        );
+        assert_eq!(query(&["rob", "search", "魚", "-n3"]), ("魚".into(), 3));
+        assert_eq!(task_query("task:todo", "a OR b"), "task:todo (a OR b)");
+        assert_eq!(task_query("task:todo", "task:done"), "task:done");
+    }
 }

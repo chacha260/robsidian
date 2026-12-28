@@ -94,6 +94,9 @@ impl SettingsView {
                             ui.checkbox(&mut cfg.smooth_scroll, "マウスホイールでなめらかにスクロールする")
                                 .on_hover_text("オンにすると、ホイールを回してから少し遅れて、なめらかに動きます");
                             ui.end_row();
+                            ui.label("ファイル一覧");
+                            ui.checkbox(&mut cfg.reveal_active, "開いたノートの場所まで一覧を開く");
+                            ui.end_row();
                             ui.label("リボン");
                             ui.checkbox(&mut cfg.show_ribbon, "左端にアイコンの列を出す")
                                 .on_hover_text("有効なコアプラグインのアイコンと、設定の歯車を並べます");
@@ -149,7 +152,7 @@ impl SettingsView {
                         cfg.vim = style > 0;
                         cfg.helix = style == 2;
                     });
-                ui.checkbox(&mut cfg.smart_lists, "Enterでリストを続け、Tabで字下げする");
+                ui.checkbox(&mut cfg.smart_lists, "Enterでリストを続け、Tabで字下げする（表の中では、下 / 次のセルへ移る）");
                     ui.checkbox(&mut cfg.auto_pair, "括弧を自動で閉じ、選択範囲を記号で囲む");
                     ui.horizontal(|ui| {
                         ui.label("自動保存までの時間");

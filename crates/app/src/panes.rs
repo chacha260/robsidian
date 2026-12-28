@@ -5,7 +5,7 @@
 //! 同じノートを2つ以上のペインに出せる（本文はノートごとに1つで、エディタの状態はペインごと）。
 
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// 分割の向き
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -42,6 +42,9 @@ pub struct Panes {
     pub root: Node,
     pub panes: BTreeMap<usize, Pane>,
     pub focused: usize,
+    /// 固定したタブ（ノートごと。どのペインに出していても固定になる）
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    pub pinned: BTreeSet<String>,
 }
 
 impl Default for Panes {
@@ -50,6 +53,7 @@ impl Default for Panes {
             root: Node::Pane(0),
             panes: BTreeMap::from([(0, Pane::default())]),
             focused: 0,
+            pinned: BTreeSet::new(),
         }
     }
 }
@@ -111,6 +115,7 @@ impl Panes {
         for p in self.panes.values_mut() {
             p.tabs.retain(|t| open.contains(t));
         }
+        self.pinned.retain(|t| open.contains(t));
         // フォーカスのあるペインにアクティブなノートがあれば、そのまま（同じノートがほかのペインにもあるとき）
         let keep = active.is_some_and(|a| self.contains(self.focused, a));
         if let Some(id) = active.and_then(|a| self.pane_of(a)).filter(|_| !keep) {
@@ -169,7 +174,9 @@ impl Panes {
                 .values()
                 .flat_map(|p| p.tabs.iter().cloned())
                 .collect();
+            let pinned = std::mem::take(&mut self.pinned);
             *self = Self::default();
+            self.pinned = pinned;
             self.panes.entry(0).or_default().tabs = tabs;
         }
         if !self.panes.contains_key(&self.focused) {
@@ -291,6 +298,21 @@ impl Panes {
         id
     }
 
+    /// そのペインの `at` 番目（多すぎれば最後）にタブを足す
+    pub fn insert(&mut self, id: usize, at: usize, path: &str) {
+        let tabs = &mut self.panes.entry(id).or_default().tabs;
+        if !tabs.iter().any(|t| t == path) {
+            tabs.insert(at.min(tabs.len()), path.to_string());
+        }
+    }
+
+    /// タブを固定する / 固定を外す
+    pub fn toggle_pin(&mut self, path: &str) {
+        if !self.pinned.remove(path) {
+            self.pinned.insert(path.to_string());
+        }
+    }
+
     /// そのペインの、次（前）のタブ
     pub fn cycle(&self, pane: usize, path: &str, forward: bool) -> Option<String> {
         let tabs = self.tabs(pane);
@@ -320,6 +342,10 @@ impl Panes {
                 }
             }
         }
+        self.pinned = std::mem::take(&mut self.pinned)
+            .into_iter()
+            .map(|t| rename(&t).unwrap_or(t))
+            .collect();
     }
 
     /// `path` の枝の、`index` 番目と次の子の境目を `delta`（割合）だけ動かす

@@ -10,8 +10,17 @@ const MAX_RECENT: usize = 30;
 pub struct Workspace {
     pub bookmarks: Vec<String>,
     pub recent: Vec<String>,
+    /// 名前を付けて残した検索
+    pub searches: Vec<SavedSearch>,
     /// 名前を付けて保存した配置（Obsidian のワークスペース）
     pub layouts: std::collections::BTreeMap<String, Layout>,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SavedSearch {
+    pub name: String,
+    pub query: String,
 }
 
 /// タブと分割の配置
@@ -64,6 +73,17 @@ impl Workspace {
         }
     }
 
+    /// 検索を残す。同じ名前があれば、その条件を置き換える
+    pub fn save_search(&mut self, name: &str, query: &str) {
+        match self.searches.iter_mut().find(|s| s.name == name) {
+            Some(s) => s.query = query.to_string(),
+            None => self.searches.push(SavedSearch {
+                name: name.to_string(),
+                query: query.to_string(),
+            }),
+        }
+    }
+
     pub fn touch(&mut self, path: &str) {
         self.recent.retain(|r| r != path);
         self.recent.insert(0, path.to_string());
@@ -72,6 +92,9 @@ impl Workspace {
 
     /// ノート（またはフォルダ）の移動に合わせてパスを書き換える。
     pub fn renamed(&mut self, old: &str, new: &str) {
+        for panes in self.layouts.values_mut().filter_map(|l| l.panes.as_mut()) {
+            panes.rename(|p| moved_path(p, old, new));
+        }
         let in_layouts = self
             .layouts
             .values_mut()

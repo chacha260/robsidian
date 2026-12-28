@@ -1,6 +1,6 @@
 //! `rob lint`: vaultの問題を `パス:行: 内容` の形で報告する。
 
-use robsidian_core::{LinkKind, Vault};
+use robsidian_core::{block, parse, unused, LinkKind, Vault};
 use serde::Serialize;
 use std::collections::BTreeMap;
 
@@ -19,6 +19,29 @@ pub struct Issue {
 pub enum Level {
     Error,
     Warning,
+}
+
+/// どこからも使われていない添付ファイル（`--unused-files`）
+pub fn unused_files(vault: &Vault) -> Vec<Issue> {
+    let issue = |u: unused::Unused| {
+        let size = unused::size_label(u.size);
+        Issue {
+            path: u.path,
+            line: 0,
+            level: Level::Warning,
+            code: if u.mentioned {
+                "maybe-unused-file"
+            } else {
+                "unused-file"
+            },
+            message: if u.mentioned {
+                format!("リンクはありませんが、名前がどこかに書かれています（{size}）")
+            } else {
+                format!("どこからも使われていません（{size}）")
+            },
+        }
+    };
+    unused::find(vault).into_iter().map(issue).collect()
 }
 
 pub fn run(vault: &Vault, orphans: bool) -> Vec<Issue> {
@@ -42,6 +65,45 @@ pub fn run(vault: &Vault, orphans: bool) -> Vec<Issue> {
                     "UTF-8 ではありません（{encoding} と推定）。書き換えられないので、`rob to-utf8` で変換してください"
                 ),
             });
+        }
+        // 見出しやブロック（`^id`）を指すリンクの、その先があるか
+        let mut section = |link: &parse::Link, dst: &str| {
+            let Some(want) = link.heading.as_deref().filter(|h| !h.is_empty()) else {
+                return;
+            };
+            let Some(target) = vault.note(dst) else {
+                return;
+            };
+            let block = want.starts_with('^');
+            let found = if block {
+                block::section(&target.text, want).is_some()
+            } else {
+                block::find_heading(&target.parsed.headings, want).is_some()
+            };
+            if !found {
+                issues.push(Issue {
+                    path: note.path.clone(),
+                    line: link.line + 1,
+                    level: Level::Warning,
+                    code: if block {
+                        "missing-block"
+                    } else {
+                        "missing-heading"
+                    },
+                    message: format!(
+                        "{dst} に、リンク先の{}がありません: #{want}",
+                        if block { "ブロック" } else { "見出し" }
+                    ),
+                });
+            }
+        };
+        for link in &note.parsed.local_links {
+            section(link, &note.path);
+        }
+        for link in &note.parsed.links {
+            if let Some(dst) = vault.resolve(&link.target, &note.path) {
+                section(link, dst);
+            }
         }
         for link in &note.parsed.links {
             let resolved = vault.resolve(&link.target, &note.path);
@@ -150,6 +212,33 @@ mod tests {
                 ("lonely.md".into(), 0, "orphan"),
                 // [[dup]] は x/dup.md を指すので、y/dup.md はどこからもリンクされていない
                 ("y/dup.md".into(), 0, "orphan"),
+            ]
+        );
+    }
+
+    #[test]
+    fn finds_missing_headings_and_blocks() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("a.md"),
+            "# 見出し\n文 ^p1\n\n[[b#ある]] [[b#無い]]\n[[b#^x1]] [[b#^x2]] [[#見出し]]\n[[#^p1]] [x](#nai) [y](b.md#my-title)",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("b.md"),
+            "# ある\n## My: Title\n- 項目 ^x1\n",
+        )
+        .unwrap();
+        let got: Vec<(usize, &str)> = run(&Vault::open(dir.path()).unwrap(), false)
+            .into_iter()
+            .map(|i| (i.line, i.code))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                (4, "missing-heading"),
+                (5, "missing-block"),
+                (6, "missing-heading")
             ]
         );
     }

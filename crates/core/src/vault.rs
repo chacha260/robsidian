@@ -4,6 +4,7 @@
 //! 本文もメモリに保持するので、検索やバックリンク表示はディスクI/Oなしで返る。
 //! Obsidianのvaultとそのまま互換（`[[wikilink]]`、`#tag`、frontmatter）。
 
+use crate::block;
 use crate::encoding;
 use crate::history;
 use crate::parse::{self, Link, LinkKind, Parsed};
@@ -31,6 +32,83 @@ pub struct Note {
     /// UTF-8 でないファイルの、推定した文字コード。`text` はその文字コードで読んだもの。
     /// あるあいだは読み取り専用（[`Vault::write_note`] は断る）
     pub encoding: Option<&'static str>,
+}
+
+/// リンクの `#` の後ろ（見出しの指定）の範囲
+fn heading_span(text: &str, link: &parse::Link) -> Option<std::ops::Range<usize>> {
+    if link.target.is_empty() && link.kind == LinkKind::Markdown {
+        // `[文字](#見出し)` は、`#見出し` の全体が範囲になっている
+        return Some(link.span.start + 1..link.span.end);
+    }
+    let rest = &text[link.span.end..];
+    let start = rest.find('#')? + 1;
+    let ends: &[char] = match link.kind {
+        LinkKind::Wiki => &['|', ']', '\n'],
+        // `<…>` の中なら、空白も名前のうち
+        LinkKind::Markdown if text[..link.span.start].ends_with('<') => &['>', '\n'],
+        LinkKind::Markdown => &[')', ' ', '\t', '\n'],
+    };
+    let len = rest[start..].find(ends)?;
+    // 表の中の `[[ノート#見出し\|別名]]`
+    let len = rest[start..start + len]
+        .strip_suffix('\\')
+        .filter(|_| rest[start + len..].starts_with('|'))
+        .map_or(len, str::len);
+    Some(link.span.end + start..link.span.end + start + len)
+}
+
+/// 見出しの指定（`A#B` の入れ子もある）のうち、`index` 番目の見出しを指す所を `new` にする
+fn heading_target(
+    raw: &str,
+    kind: LinkKind,
+    headings: &[parse::Heading],
+    index: usize,
+    new: &str,
+) -> String {
+    let rename = |part: &str| -> String {
+        let plain = match kind {
+            LinkKind::Wiki => part.trim().to_string(),
+            LinkKind::Markdown => parse::percent_decode(part),
+        };
+        if plain.starts_with('^') || block::find_heading(headings, &plain) != Some(index) {
+            return part.to_string();
+        }
+        // `#my-heading` のような書き方は、そのままの流儀で書く
+        let old = &headings[index].text;
+        let slug = plain == parse::slug(&plain)
+            && plain.to_lowercase() != old.to_lowercase()
+            && !block::heading_key(new).is_empty();
+        let text = if slug {
+            block::heading_key(new)
+        } else {
+            block::heading_link(new)
+        };
+        match kind {
+            LinkKind::Wiki => text,
+            LinkKind::Markdown => parse::percent_encode_path(&text),
+        }
+    };
+    raw.split('#').map(rename).collect::<Vec<_>>().join("#")
+}
+
+/// 移すもの1つ（パスは vault からの相対と、実際の場所）
+struct Move {
+    old: String,
+    new: String,
+    from: PathBuf,
+    to: PathBuf,
+    is_dir: bool,
+}
+
+impl Move {
+    /// 移した後の `p` のパス（この移動に関わらなければ None）
+    fn apply(&self, p: &str) -> Option<String> {
+        if p == self.old {
+            return Some(self.new.clone());
+        }
+        let rest = p.strip_prefix(&self.old).filter(|_| self.is_dir)?;
+        rest.starts_with('/').then(|| format!("{}{rest}", self.new))
+    }
 }
 
 /// 複数のノートをまとめて書き換えた結果
@@ -962,39 +1040,59 @@ impl Vault {
     /// ノート・添付ファイル・フォルダを移動/改名し、vault内のリンクを追従させる。
     /// 書き換えたノートのパス（移動後）を返す。
     pub fn rename(&mut self, old: &str, new: &str) -> Result<Rewritten> {
-        let old = old.trim_matches('/');
-        let mut new = new.trim().replace('\\', "/").trim_matches('/').to_string();
-        let old_abs = self.checked(old)?;
-        if !old_abs.exists() {
-            bail!("not found: {old}");
+        self.rename_all(&[(old.to_string(), new.to_string())])
+    }
+
+    /// 複数のファイルやフォルダを一度に移す（リンクの書き換えと索引の作り直しは1回で済ませる）。
+    /// 1つでも移せないものがあれば、何も動かさずにエラーにする。
+    pub fn rename_all(&mut self, moves: &[(String, String)]) -> Result<Rewritten> {
+        let mut plan: Vec<Move> = Vec::new();
+        for (old, new) in moves {
+            let old = old.trim_matches('/').to_string();
+            let mut new = new.trim().replace('\\', "/").trim_matches('/').to_string();
+            let from = self.checked(&old)?;
+            if !from.exists() {
+                bail!("not found: {old}");
+            }
+            let is_dir = from.is_dir();
+            if !is_dir && is_note_path(&old) && !is_note_path(&new) {
+                new.push_str(".md");
+            }
+            let to = self.checked(&new)?;
+            if old == new {
+                continue;
+            }
+            if to.exists() && old.to_lowercase() != new.to_lowercase() {
+                bail!("already exists: {new}");
+            }
+            if is_dir && new.starts_with(&format!("{old}/")) {
+                bail!("cannot move a folder into itself");
+            }
+            let same = |m: &Move| m.new.to_lowercase() == new.to_lowercase();
+            if plan.iter().any(same) {
+                bail!("already exists: {new}");
+            }
+            plan.push(Move {
+                old,
+                new,
+                from,
+                to,
+                is_dir,
+            });
         }
-        let is_dir = old_abs.is_dir();
-        if !is_dir && is_note_path(old) && !is_note_path(&new) {
-            new.push_str(".md");
-        }
-        let new_abs = self.checked(&new)?;
-        if old == new {
+        // 一緒に移すフォルダの中のものは、フォルダごと動く
+        let dirs: Vec<String> = plan
+            .iter()
+            .filter(|m| m.is_dir)
+            .map(|m| format!("{}/", m.old))
+            .collect();
+        plan.retain(|m| !dirs.iter().any(|d| m.old.starts_with(d)));
+        if plan.is_empty() {
             return Ok(Rewritten::default());
-        }
-        if new_abs.exists() && old.to_lowercase() != new.to_lowercase() {
-            bail!("already exists: {new}");
-        }
-        if is_dir && new.starts_with(&format!("{old}/")) {
-            bail!("cannot move a folder into itself");
         }
 
         // 旧パス → 新パス
-        let moved = |p: &str| -> Option<String> {
-            if p == old {
-                Some(new.clone())
-            } else if is_dir {
-                p.strip_prefix(old)
-                    .filter(|rest| rest.starts_with('/'))
-                    .map(|rest| format!("{new}{rest}"))
-            } else {
-                None
-            }
-        };
+        let moved = |p: &str| plan.iter().find_map(|m| m.apply(p));
 
         let mut rewrites = self.retarget(&moved);
         // 索引を作った後に外部で変わっていたノートは、読み直してから書き換えを作り直す
@@ -1011,12 +1109,25 @@ impl Vault {
             rewrites = self.retarget(&moved);
         }
 
-        if let Some(parent) = new_abs.parent() {
-            fs::create_dir_all(parent)?;
+        for (i, m) in plan.iter().enumerate() {
+            let step = || -> std::io::Result<()> {
+                if let Some(parent) = m.to.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                fs::rename(&m.from, &m.to)
+            };
+            if let Err(e) = step() {
+                // 途中まで移したものを戻す
+                for done in plan[..i].iter().rev() {
+                    let _ = fs::rename(&done.to, &done.from);
+                }
+                let (old, new) = (&m.old, &m.new);
+                return Err(e).with_context(|| format!("failed to rename {old} -> {new}"));
+            }
         }
-        fs::rename(&old_abs, &new_abs)
-            .with_context(|| format!("failed to rename {old} -> {new}"))?;
-        history::rename(&self.root, old, &new);
+        for m in &plan {
+            history::rename(&self.root, &m.old, &m.new);
+        }
 
         // もう移動は済んでいるので、書けないノートがあっても残りは続ける
         let mut out = Rewritten::default();
@@ -1029,6 +1140,62 @@ impl Vault {
         }
         self.rescan();
         Ok(out)
+    }
+
+    /// ファイルを、同じフォルダに別の名前で写す。写した先のパスを返す
+    pub fn duplicate(&mut self, rel: &str) -> Result<String> {
+        let from = self.checked(rel)?;
+        if !from.is_file() {
+            bail!("not a file: {rel}");
+        }
+        self.import(&from, parent_dir(rel))
+    }
+
+    /// vault の外のファイルを、フォルダ `dir` に写す（同名があれば番号を付ける）。写した先のパスを返す
+    pub fn import(&mut self, src: &Path, dir: &str) -> Result<String> {
+        let name = src.file_name().context("no file name")?.to_string_lossy();
+        // `.` で始まるものは索引に載らないので、写しても見えなくなる
+        if !src.is_file() || name.starts_with('.') {
+            bail!("not a file: {}", src.display());
+        }
+        let rel = self.free_path(dir, &name);
+        let to = self.checked(&rel)?;
+        if let Some(parent) = to.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        // 大きなファイルもあるので、中身は読まずに写す。途中で失敗したものは残さない
+        if let Err(e) = fs::copy(src, &to) {
+            let _ = fs::remove_file(&to);
+            return Err(e).with_context(|| format!("failed to copy {}", src.display()));
+        }
+        self.register_dirs(&rel);
+        if !self.reload(&rel) {
+            self.files.insert(rel.clone());
+            self.rebuild_links();
+        }
+        Ok(rel)
+    }
+
+    /// フォルダ `dir` の中で、まだ使われていないパス（同名があれば番号を付ける）
+    fn free_path(&self, dir: &str, name: &str) -> String {
+        let join = |file: &str| {
+            if dir.is_empty() {
+                file.to_string()
+            } else {
+                format!("{dir}/{file}")
+            }
+        };
+        let (stem, ext) = match name.rsplit_once('.') {
+            Some((stem, ext)) => (stem, format!(".{ext}")),
+            None => (name, String::new()),
+        };
+        let mut candidate = join(name);
+        let mut n = 1;
+        while self.abs(&candidate).exists() {
+            candidate = join(&format!("{stem} {n}{ext}"));
+            n += 1;
+        }
+        candidate
     }
 
     /// ノートやファイルの移動（`moved`: 旧パス → 新パス）に合わせて、リンクを書き換えた本文を作る。
@@ -1088,6 +1255,124 @@ impl Vault {
         }
 
         rewrites
+    }
+
+    /// ノート `path` の `line` 行目（0始まり）の見出しを `new` に変え、その見出しへのリンクを追従させる。
+    /// 同じ名前の見出しが複数あるとき、リンクが指すのは最初のものだけ。
+    pub fn rename_heading(&mut self, path: &str, line: usize, new: &str) -> Result<Rewritten> {
+        self.reload(path);
+        let note = self
+            .note(path)
+            .with_context(|| format!("not found: {path}"))?;
+        if let Some(encoding) = note.encoding {
+            bail!("{path}: {}", not_utf8(encoding));
+        }
+        let headings = &note.parsed.headings;
+        let index = headings
+            .iter()
+            .position(|h| h.line == line)
+            .context("見出しが見つかりません")?;
+        // 書いた後に、見出しとして読まれる文字（末尾の `#` は落ちる）
+        let new = new.split_whitespace().collect::<Vec<_>>().join(" ");
+        let new = parse::parse_heading(&format!("# {new}"), 0)
+            .map(|h| h.text)
+            .unwrap_or_default();
+        let key = block::heading_key(&new);
+        if new.is_empty() || (key.is_empty() && block::heading_link(&new).is_empty()) {
+            bail!("見出しの名前が空か、記号だけです");
+        }
+        let clash = headings.iter().enumerate().any(|(i, h)| {
+            i != index
+                && (h.text.to_lowercase() == new.to_lowercase()
+                    || (!key.is_empty() && block::heading_key(&h.text) == key))
+        });
+        if clash {
+            bail!("同じ名前の見出しがすでにあります: {new}");
+        }
+
+        // 索引を作った後に外部で変わっていたノートは、読み直してから書き換えを作り直す
+        let stale: Vec<String> = self
+            .heading_rewrites(path, index, &new)
+            .into_iter()
+            .map(|(p, _)| p)
+            .filter(|p| self.disk_text(p).as_deref() != self.note(p).map(|n| n.text.as_str()))
+            .collect();
+        for path in &stale {
+            self.reload(path);
+        }
+        let mut rewrites = self.heading_rewrites(path, index, &new);
+        // 見出しのあるノートに書けなければ、何も変えない
+        if let Some(i) = rewrites.iter().position(|(p, _)| p == path) {
+            let (_, text) = rewrites.remove(i);
+            self.write_note(path, &text)?;
+        }
+        let mut out = self.write_all(rewrites);
+        out.updated.insert(0, path.to_string());
+        Ok(out)
+    }
+
+    /// `path` の `index` 番目の見出しを `new` に変えるときの、書き換えが要るノートと本文
+    fn heading_rewrites(&self, path: &str, index: usize, new: &str) -> Vec<(String, String)> {
+        let Some(owner) = self.note(path) else {
+            return Vec::new();
+        };
+        let headings = &owner.parsed.headings;
+        let Some(heading) = headings.get(index) else {
+            return Vec::new();
+        };
+        // 見出しの行の中の、文字の範囲
+        let line_start: usize = owner
+            .text
+            .split_inclusive('\n')
+            .take(heading.line)
+            .map(str::len)
+            .sum();
+        let line = owner.text[line_start..].lines().next().unwrap_or("");
+        let marks = line.find('#').unwrap_or(0) + usize::from(heading.level);
+        let gap = line[marks..].len() - line[marks..].trim_start().len();
+        let start = line_start + marks + gap;
+        let own = start..start + heading.text.len();
+
+        let mut out = Vec::new();
+        for note in self.notes.values() {
+            let mut edits: Vec<(std::ops::Range<usize>, String)> = Vec::new();
+            let here = note.path == path;
+            if here {
+                let space = if gap == 0 { " " } else { "" };
+                edits.push((own.clone(), format!("{space}{new}")));
+            }
+            let local = note.parsed.local_links.iter().filter(|_| here);
+            let links = note
+                .parsed
+                .links
+                .iter()
+                .filter(|l| l.heading.is_some())
+                .filter(|l| self.resolve(&l.target, &note.path) == Some(path));
+            for link in links.chain(local) {
+                let Some(range) = heading_span(&note.text, link) else {
+                    continue;
+                };
+                // 見出しの中に書かれたリンクは、見出しごと置き換わる
+                if here && range.start < own.end && own.start < range.end {
+                    continue;
+                }
+                let raw = &note.text[range.clone()];
+                let text = heading_target(raw, link.kind, headings, index, new);
+                if text != raw {
+                    edits.push((range, text));
+                }
+            }
+            if edits.is_empty() {
+                continue;
+            }
+            edits.sort_by_key(|(r, _)| r.start);
+            let mut text = note.text.clone();
+            for (range, rep) in edits.into_iter().rev() {
+                text.replace_range(range, &rep);
+            }
+            out.push((note.path.clone(), text));
+        }
+        out
     }
 
     /// `source` の本文を `target` の末尾に足し、`source` へのリンクを `target` に付け替える
@@ -1397,21 +1682,7 @@ impl Vault {
             }
             Some(s) => s.to_string(),
         };
-        let join = |file: &str| {
-            if folder.is_empty() {
-                file.to_string()
-            } else {
-                format!("{folder}/{file}")
-            }
-        };
-        let (stem, ext) = name.rsplit_once('.').unwrap_or((name, ""));
-        let mut candidate = join(name);
-        let mut n = 1;
-        while self.abs(&candidate).exists() {
-            candidate = join(&format!("{stem} {n}.{ext}"));
-            n += 1;
-        }
-        candidate
+        self.free_path(&folder, name)
     }
 
     /// 添付ファイル（ノート以外）を書き込む。
@@ -1428,6 +1699,23 @@ impl Vault {
         self.files.insert(rel.to_string());
         self.rebuild_links();
         Ok(())
+    }
+
+    /// ノートを印刷用の HTML 1つにして `.robsidian/print/` に書き、その場所を返す。前に書いたものは消す。
+    /// 一時フォルダに置かないのは、ほかの人から読めることと、開けないブラウザがあるため
+    /// （Ubuntu の Firefox は、`/tmp` とホームの直下の隠しフォルダを読めない）
+    pub fn write_print(&self, rel: &str) -> Result<PathBuf> {
+        let html = crate::export::single(self, rel)?;
+        let dir = self.root.join(".robsidian").join("print");
+        if dir.is_dir() {
+            fs::remove_dir_all(&dir)?;
+        }
+        fs::create_dir_all(&dir)?;
+        // URL として開くので、特別な意味になる文字を避ける
+        let name = strip_note_ext(file_name(rel)).replace([' ', '#', '?', '%'], "-");
+        let path = dir.join(format!("{name}.html"));
+        atomic_write(&path, html.as_bytes())?;
+        Ok(path)
     }
 
     /// テンプレートを置くフォルダ。Obsidianの設定（`.obsidian/templates.json` の folder）、
@@ -1464,36 +1752,70 @@ impl Vault {
 
     /// テンプレートを展開した本文。`title` は作るノートの名前。
     pub fn render_template(&self, template: &str, title: &str) -> Option<String> {
+        self.render_template_at(template, title, &chrono::Local::now())
+    }
+
+    fn render_template_at(
+        &self,
+        template: &str,
+        title: &str,
+        time: &chrono::DateTime<chrono::Local>,
+    ) -> Option<String> {
         let text = &self.notes.get(template)?.text;
-        Some(template::render(text, title, &chrono::Local::now()))
+        Some(template::render(text, title, time))
     }
 
     /// 指定日のデイリーノートのパス。Obsidianの設定
     /// （`.obsidian/daily-notes.json` の folder / format）があればそれに従う。
     pub fn daily_path(&self, date: chrono::NaiveDate) -> String {
+        self.daily_paths()(date)
+    }
+
+    /// 日付からデイリーノートのパスを作る関数（設定を読むのは1回だけ。何日ぶんも調べるときに使う）
+    pub fn daily_paths(&self) -> impl Fn(chrono::NaiveDate) -> String {
         let format = self
             .obsidian_setting("daily-notes.json", "format")
             .unwrap_or_else(|| "YYYY-MM-DD".to_string());
-        let name = template::format_moment(&date.and_time(chrono::NaiveTime::MIN), &format);
-        match self.obsidian_setting("daily-notes.json", "folder") {
-            Some(folder) => format!("{folder}/{name}.md"),
-            None => format!("{name}.md"),
+        let folder = self.obsidian_setting("daily-notes.json", "folder");
+        move |date| {
+            let name = template::format_moment(&date.and_time(chrono::NaiveTime::MIN), &format);
+            match &folder {
+                Some(folder) => format!("{folder}/{name}.md"),
+                None => format!("{name}.md"),
+            }
         }
     }
 
     /// 今日のデイリーノートを（無ければ作って）返す。作るときは、Obsidianの設定で
     /// 指定されたテンプレート（`.obsidian/daily-notes.json` の template）を展開する。
     pub fn daily(&mut self) -> Result<String> {
-        let rel = self.daily_path(chrono::Local::now().date_naive());
+        self.daily_on(chrono::Local::now().date_naive())
+    }
+
+    /// 指定日のデイリーノートを（無ければ作って）返す。テンプレートの日付は、その日になる
+    pub fn daily_on(&mut self, date: chrono::NaiveDate) -> Result<String> {
+        let rel = self.daily_path(date);
         if !self.notes.contains_key(&rel) {
             if self.abs(&rel).exists() {
                 self.reload(&rel);
             } else {
                 let title = strip_note_ext(file_name(&rel)).to_string();
+                let now = chrono::Local::now();
+                // 夏時間でその時刻が無い日は、今の日時で代える
+                let time = date
+                    .and_time(now.time())
+                    .and_local_timezone(chrono::Local)
+                    .earliest()
+                    .unwrap_or(now);
                 let body = self
                     .obsidian_setting("daily-notes.json", "template")
-                    .and_then(|t| self.find_template(&t).map(str::to_string))
-                    .and_then(|t| self.render_template(&t, &title))
+                    .and_then(|t| {
+                        // テンプレートのフォルダの外にあるノートも指定できる（Obsidian と同じ）
+                        let path = format!("{}.md", strip_note_ext(&t));
+                        let found = self.note(&path).map(|n| n.path.as_str());
+                        found.or_else(|| self.find_template(&t)).map(str::to_string)
+                    })
+                    .and_then(|t| self.render_template_at(&t, &title, &time))
                     .unwrap_or_default();
                 self.write_note(&rel, &body)?;
             }
@@ -1586,6 +1908,118 @@ mod tests {
         let versions = history::list(d.path(), "b.md");
         assert_eq!(versions.len(), 1);
         assert_eq!(versions[0].read().unwrap(), "new [[a]] more\n");
+    }
+
+    #[test]
+    fn renamed_headings_keep_links() {
+        let (d, mut v) = vault(&[
+            (
+                "n.md",
+                "---\nx: 1\n---\n## My Plan ##\n[[#my plan]] [t](#my-plan) [[#^id]]\n### 細目\n## 別 [[#My Plan]]\n## 細目\n",
+            ),
+            (
+                "a.md",
+                "[[n#My Plan]] ![[n#my plan#細目|x]] [m](n.md#My%20Plan) [s](n.md#my-plan \"t\") [p](<n.md#My Plan>)\n| [[n#My Plan\\|別名]] |\n[[n]] [[n#別 My Plan]] [[b#My Plan]]\n`[[n#My Plan]]`",
+            ),
+            ("b.md", "# My Plan\n[[#My Plan]]"),
+        ]);
+        let done = v.rename_heading("n.md", 3, " 計画: (案) | 1 ").unwrap();
+        assert_eq!(done.updated, ["n.md", "a.md"]);
+        let text = |v: &Vault, p: &str| v.note(p).unwrap().text.clone();
+        assert_eq!(
+            text(&v, "n.md"),
+            "---\nx: 1\n---\n## 計画: (案) | 1 ##\n[[#計画 (案) 1]] [t](#計画-案-1) [[#^id]]\n### 細目\n## 別 [[#計画 (案) 1]]\n## 細目\n"
+        );
+        assert_eq!(
+            text(&v, "a.md"),
+            "[[n#計画 (案) 1]] ![[n#計画 (案) 1#細目|x]] [m](n.md#計画%20%28案%29%201) [s](n.md#計画-案-1 \"t\") [p](<n.md#計画%20%28案%29%201>)\n| [[n#計画 (案) 1\\|別名]] |\n[[n]] [[n#別 My Plan]] [[b#My Plan]]\n`[[n#My Plan]]`"
+        );
+        assert_eq!(text(&v, "b.md"), "# My Plan\n[[#My Plan]]");
+        // 書き換えた後も、同じ見出しに届く
+        let n = v.note("n.md").unwrap();
+        for link in &v.note("a.md").unwrap().parsed.links[..5] {
+            let want = link.heading.as_deref().unwrap();
+            let want = want.split('#').next().unwrap();
+            assert_eq!(block::find_heading(&n.parsed.headings, want), Some(0));
+        }
+
+        // 2つ目の同じ名前の見出しは、リンクの先ではない
+        v.rename_heading("n.md", 7, "後ろ").unwrap();
+        assert!(text(&v, "a.md").contains("#細目|x"));
+        // ほかの見出しと同じ名前、空、見出しでない行は断る
+        for (line, name) in [(5, "後ろ"), (5, " # "), (4, "x")] {
+            assert!(
+                v.rename_heading("n.md", line, name).is_err(),
+                "{line} {name}"
+            );
+        }
+        // 書き換える前の内容は、履歴に残る
+        assert!(!history::list(d.path(), "a.md").is_empty());
+    }
+
+    #[test]
+    fn moves_many_at_once_or_nothing() {
+        let pair = |a: &str, b: &str| (a.to_string(), b.to_string());
+        let (d, mut v) = vault(&[
+            ("a.md", "[m](b.md) [[c]] ![[p.png]]"),
+            ("b.md", "[m](a.md) [n](dir/x.md)"),
+            ("c.md", "[m](a.md)"),
+            ("p.png", ""),
+            ("dir/x.md", "[m](../b.md)"),
+            ("dst/c.md", ""),
+        ]);
+        // 1つでも移せなければ、何も動かない
+        let clash = [pair("a.md", "dst/a.md"), pair("c.md", "dst/c.md")];
+        assert!(v.rename_all(&clash).is_err());
+        let twice = [pair("a.md", "dst/z.md"), pair("b.md", "dst/Z.md")];
+        assert!(v.rename_all(&twice).is_err());
+        assert!(v
+            .rename_all(&[pair("a.md", "dst/a.md"), pair("ない.md", "x")])
+            .is_err());
+        assert!(v.note("a.md").is_some() && d.path().join("a.md").exists());
+        // 一緒に移すもの同士のリンクも、残るノートのリンクも合う
+        let done = v
+            .rename_all(&[
+                pair("a.md", "dst/a.md"),
+                pair("b.md", "dst/b.md"),
+                pair("p.png", "dst/p.png"),
+                pair("dir", "dst/dir"),
+                pair("dir/x.md", "dst/x.md"),
+            ])
+            .unwrap();
+        assert!(done.skipped.is_empty());
+        let text = |p: &str| v.note(p).unwrap().text.clone();
+        assert_eq!(text("dst/a.md"), "[m](b.md) [[c]] ![[p.png]]");
+        assert_eq!(text("dst/b.md"), "[m](a.md) [n](dir/x.md)");
+        assert_eq!(text("c.md"), "[m](dst/a.md)");
+        // フォルダと、その中のノートを両方選んでいたら、フォルダごと動く
+        assert_eq!(text("dst/dir/x.md"), "[m](../b.md)");
+        assert!(v.note("dst/x.md").is_none());
+    }
+
+    #[test]
+    fn copies_get_free_names() {
+        let (d, mut v) = vault(&[("n/a.md", "x"), ("n/a 1.md", ""), ("n/LICENSE", "l")]);
+        assert_eq!(v.duplicate("n/a.md").unwrap(), "n/a 2.md");
+        assert_eq!(v.note("n/a 2.md").unwrap().text, "x");
+        assert_eq!(v.duplicate("n/LICENSE").unwrap(), "n/LICENSE 1");
+        assert!(v.duplicate("n").is_err());
+        // vault の外から
+        let out = tempfile::tempdir().unwrap();
+        let file = |name: &str| {
+            let p = out.path().join(name);
+            fs::write(&p, "外").unwrap();
+            p
+        };
+        assert_eq!(v.import(&file("p.png"), "新/中").unwrap(), "新/中/p.png");
+        assert!(v.files().any(|f| f == "新/中/p.png"));
+        assert!(v.dirs().any(|f| f == "新"));
+        assert_eq!(v.import(&file("m.md"), "").unwrap(), "m.md");
+        assert_eq!(v.note("m.md").unwrap().text, "外");
+        assert!(v.import(&file(".hidden"), "").is_err());
+        assert!(v.import(out.path(), "").is_err());
+        assert!(v.import(&file("q.png"), "../外").is_err());
+        assert!(d.path().join("n/a 2.md").exists());
     }
 
     fn vault(files: &[(&str, &str)]) -> (tempfile::TempDir, Vault) {

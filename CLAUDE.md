@@ -26,3 +26,5 @@ Obsidian互換のvaultを扱う、純Rust（egui）製のノートアプリ。
 `Xvfb :99` を起動し、`DISPLAY=:99 LIBGL_ALWAYS_SOFTWARE=1` で `target/debug/robsidian <vault>` を起動、
 `xdotool` で操作して `import -window root` でスクリーンショットを撮る。
 X11では `libxkbcommon-x11` が必要。
+
+手順と、そのまま使える関数は `.claude/skills/gui-check`。コミット前の確認からリリースまでは `.claude/skills/release-pr`。

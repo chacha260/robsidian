@@ -1,10 +1,11 @@
 //! アプリ本体: 状態管理と画面全体のレイアウト。
 
-use crate::config::{Config, ViewMode};
+use crate::config::{Config, FileSort, ViewMode};
 use crate::edit;
 use crate::editor;
 use crate::external::{self, GitEvent, TrustOutcome};
 use crate::find;
+use crate::fold::{self, Folds};
 use crate::fonts;
 use crate::graph::Graph;
 use crate::history_view::{self, HistoryView};
@@ -13,21 +14,28 @@ use crate::math_view;
 use crate::preview;
 use crate::props_ui::PropsPanel;
 use crate::settings::SettingsView;
+use crate::sidebar;
+use crate::unused_view::{self, UnusedView};
 use crate::vim::{self, Vim};
 use crate::workspace::{self, Workspace};
+use chrono::Datelike as _;
 use eframe::egui::text::{CCursor, CCursorRange};
 use eframe::egui::{
     self, Align, Align2, Key, KeyboardShortcut, Layout, Modifiers, RichText, ScrollArea, TextEdit,
 };
 use egui_commonmark::{CommonMarkCache, CommonMarkViewer};
 use notify::Watcher as _;
+use robsidian_core::table::{self, Op};
 use robsidian_core::usercmd::{self, Input, Output, UserCommand};
 use robsidian_core::vault::{file_name, is_note_path, parent_dir};
-use robsidian_core::{parse, search, Heading, Mention, NoteHit, Vault};
-use std::collections::HashMap;
+use robsidian_core::{block, parse, search, Heading, Mention, NoteHit, Vault};
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
+
+#[path = "tree.rs"]
+mod tree;
 
 /// 埋め込んだノートの、まだ測っていないときの高さと、描く高さの上限
 const EMBED_ESTIMATE: f32 = 120.0;
@@ -43,6 +51,9 @@ enum Command {
     Daily,
     Save,
     CloseTab,
+    CloseOthers,
+    ReopenTab,
+    TogglePin,
     NextTab,
     PrevTab,
     ToggleView,
@@ -84,6 +95,14 @@ enum Command {
     DeleteLayout,
     Slides,
     Record,
+    /// 見出しの折りたたみ
+    Fold(fold::Op),
+    InsertTable,
+    /// カーソルのある表の、行と列の操作
+    Table(Op),
+    RenameHeading,
+    UnusedFiles,
+    Print,
 }
 
 const CTRL: Modifiers = Modifiers::COMMAND;
@@ -109,6 +128,12 @@ impl Command {
             Command::Daily => "daily note today journal",
             Command::Save => "save",
             Command::CloseTab => "close tab",
+            Command::CloseOthers => "close other tabs",
+            Command::ReopenTab => "reopen closed tab undo close",
+            Command::TogglePin => "pin unpin tab",
+            Command::RenameHeading => "rename heading",
+            Command::Print => "print pdf export html browser",
+            Command::UnusedFiles => "unused attachments files clean up orphan images",
             Command::NextTab => "next tab",
             Command::PrevTab => "previous prev tab",
             Command::ToggleView => "toggle view mode live source preview split",
@@ -147,6 +172,28 @@ impl Command {
             Command::DeleteLayout => "delete remove workspace layout",
             Command::Slides => "slides presentation present slideshow",
             Command::Record => "audio recorder record voice microphone",
+            Command::Fold(op) => match op {
+                fold::Op::CloseAll => "fold all headings collapse",
+                fold::Op::OpenAll => "unfold all headings expand",
+                _ => "fold unfold heading toggle collapse",
+            },
+            Command::InsertTable => "insert table new markdown",
+            Command::Table(op) => match op {
+                Op::RowAbove => "table row above insert add",
+                Op::RowBelow => "table row below insert add",
+                Op::RowUp => "table row up move",
+                Op::RowDown => "table row down move",
+                Op::RowDelete => "table row delete remove",
+                Op::ColumnBefore => "table column left insert add",
+                Op::ColumnAfter => "table column right insert add",
+                Op::ColumnLeft => "table column left move",
+                Op::ColumnRight => "table column right move",
+                Op::ColumnDelete => "table column delete remove",
+                Op::AlignLeft => "table align left",
+                Op::AlignCenter => "table align center",
+                Op::AlignRight => "table align right",
+                Op::Format => "table format tidy align",
+            },
             Command::GitCommit => "git commit snapshot save version",
             Command::GitPull => "git pull fetch sync download remote",
             Command::GitPush => "git push sync upload remote",
@@ -203,7 +250,18 @@ const COMMANDS: &[CommandEntry] = &[
         Some((CTRL, Key::D)),
     ),
     (Command::Save, "保存", Some((CTRL, Key::S))),
+    (
+        Command::ReopenTab,
+        "閉じたタブを開き直す",
+        Some((CTRL_SHIFT, Key::T)),
+    ),
     (Command::CloseTab, "タブを閉じる", Some((CTRL, Key::W))),
+    (
+        Command::CloseOthers,
+        "ほかのタブを閉じる（固定したものは残す）",
+        None,
+    ),
+    (Command::TogglePin, "タブを固定 / 固定を外す", None),
     (Command::NextTab, "次のタブ", Some((CTRL, Key::Tab))),
     (
         Command::ToggleView,
@@ -289,6 +347,51 @@ const COMMANDS: &[CommandEntry] = &[
         None,
     ),
     (Command::Record, "録音を開始 / 停止", None),
+    (
+        Command::Fold(fold::Op::Toggle),
+        "見出しを折りたたむ / 開く",
+        None,
+    ),
+    (
+        Command::Fold(fold::Op::CloseAll),
+        "見出しをすべて折りたたむ",
+        None,
+    ),
+    (Command::Fold(fold::Op::OpenAll), "見出しをすべて開く", None),
+    (
+        Command::RenameHeading,
+        "見出しを改名（リンクも書き換える）",
+        None,
+    ),
+    (Command::Print, "ブラウザで開いて印刷（PDF）", None),
+    (Command::UnusedFiles, "使っていない添付ファイルの整理", None),
+    (Command::InsertTable, "表を挿入", None),
+    (Command::Table(Op::RowAbove), "表: 上に行を追加", None),
+    (Command::Table(Op::RowBelow), "表: 下に行を追加", None),
+    (Command::Table(Op::RowUp), "表: 行を上へ移動", None),
+    (Command::Table(Op::RowDown), "表: 行を下へ移動", None),
+    (Command::Table(Op::RowDelete), "表: 行を削除", None),
+    (Command::Table(Op::ColumnBefore), "表: 左に列を追加", None),
+    (Command::Table(Op::ColumnAfter), "表: 右に列を追加", None),
+    (Command::Table(Op::ColumnLeft), "表: 列を左へ移動", None),
+    (Command::Table(Op::ColumnRight), "表: 列を右へ移動", None),
+    (Command::Table(Op::ColumnDelete), "表: 列を削除", None),
+    (
+        Command::Table(Op::AlignLeft),
+        "表: 列を左寄せ（もう一度で解除）",
+        None,
+    ),
+    (
+        Command::Table(Op::AlignCenter),
+        "表: 列を中央寄せ（もう一度で解除）",
+        None,
+    ),
+    (
+        Command::Table(Op::AlignRight),
+        "表: 列を右寄せ（もう一度で解除）",
+        None,
+    ),
+    (Command::Table(Op::Format), "表: 桁をそろえる", None),
     (Command::GitCommit, "gitにスナップショットをコミット", None),
     (
         Command::GitPull,
@@ -304,6 +407,30 @@ enum Action {
     FollowLink {
         target: String,
         from: String,
+    },
+    /// カレンダーの日を押した
+    Daily(chrono::NaiveDate),
+    /// ペインの、そのノートのほかのタブを閉じる
+    CloseOthers(usize, String),
+    /// タブを固定する / 固定を外す
+    TogglePin(String),
+    /// ファイルやフォルダを、フォルダへ移す
+    MoveFiles(Vec<String>, String),
+    /// OS から落とされたファイルを、フォルダへ写す
+    Import(Vec<PathBuf>, String),
+    /// OS から落とされたファイルを、開いているノートに添付する
+    Attach(Vec<PathBuf>),
+    Duplicate(String),
+    /// OS のファイル一覧で見せる
+    RevealInOs(String),
+    /// 残した検索を消す（番号）
+    RemoveSearch(usize),
+    /// ブロック（最初の行, 文）に `^id` を付ける
+    MarkBlock {
+        path: String,
+        line: usize,
+        text: String,
+        id: String,
     },
     /// タブ（パス）を、元のペインから、そのペインの、そのタブの前（無ければ最後）に移す
     MoveTab(String, usize, usize, Option<String>),
@@ -367,7 +494,12 @@ enum Dialog {
         new: String,
     },
     Delete {
-        path: String,
+        paths: Vec<String>,
+    },
+    /// 複数のファイルやフォルダを、フォルダ `dir` へ移す
+    MoveTo {
+        paths: Vec<String>,
+        dir: String,
     },
     /// 選択範囲（または見出しの節）を新しいノートに切り出す
     Extract {
@@ -386,6 +518,33 @@ enum Dialog {
     },
     SaveLayout {
         name: String,
+    },
+    /// タグ `old` を改名する
+    RenameTag {
+        old: String,
+        new: String,
+    },
+    /// その日のデイリーノートを作る
+    CreateDaily {
+        date: chrono::NaiveDate,
+        path: String,
+    },
+    /// 見出し `old`（`line` 行目）を改名し、リンクを追従させる
+    RenameHeading {
+        path: String,
+        line: usize,
+        old: String,
+        new: String,
+    },
+    /// 表を挿入する（見出しを除く行数, 列数）
+    InsertTable {
+        rows: usize,
+        columns: usize,
+    },
+    /// 検索の条件に名前を付けて残す
+    SaveSearch {
+        name: String,
+        query: String,
     },
     /// UTF-8 でないノートを変換する
     ToUtf8 {
@@ -434,6 +593,52 @@ struct Tab {
     footnotes: Option<(u64, Vec<robsidian_core::text::Footnote>)>,
     /// プラグインが本文を書き換えた直後の版（その内容の保存では、保存のイベントを呼ばない）
     plugin_edit: Option<u64>,
+    /// 折りたたんだ見出し
+    folds: Folds,
+}
+
+/// 日 → その日のデイリーノートのパスと、カレンダーの印
+type CalendarMarks = BTreeMap<chrono::NaiveDate, (String, sidebar::Mark)>;
+
+/// `month`（1日）の月の、デイリーノートと、期日のあるタスク
+fn calendar_marks(vault: &Vault, month: chrono::NaiveDate) -> CalendarMarks {
+    let daily = vault.daily_paths();
+    let mut out: CalendarMarks = month
+        .iter_days()
+        .take_while(|d| d.month() == month.month())
+        .map(|day| {
+            let path = daily(day);
+            let note = vault.note(&path).is_some();
+            (day, (path, sidebar::Mark { note, tasks: 0 }))
+        })
+        .collect();
+    let tasks = vault.notes().flat_map(|n| &n.parsed.tasks);
+    for due in tasks.filter(|t| !t.done()).filter_map(|t| t.due) {
+        if let Some((_, mark)) = out.get_mut(&due) {
+            mark.tasks += 1;
+        }
+    }
+    out
+}
+
+/// 開き直すために覚えておく、閉じたタブ
+struct ClosedTab {
+    path: String,
+    pane: usize,
+    /// ペインの中の並び
+    index: usize,
+    cursor: usize,
+}
+
+impl Dialog {
+    fn rename_heading(path: &str, heading: &parse::Heading) -> Self {
+        Self::RenameHeading {
+            path: path.to_string(),
+            line: heading.line,
+            old: heading.text.clone(),
+            new: heading.text.clone(),
+        }
+    }
 }
 
 /// 1つのペインでの、エディタの組版
@@ -475,6 +680,7 @@ impl Tab {
             counts: std::cell::Cell::new(None),
             saves: 0,
             plugin_edit: None,
+            folds: Folds::default(),
             footnotes: None,
         }
     }
@@ -601,61 +807,109 @@ struct CompletionItem {
     insert: String,
     /// 横に薄く見せる説明（リンクの補完ではノートのパス）
     detail: String,
+    /// 選んだら `^id` を付けるブロック（ノートのパス, 最初の行, 文）。`insert` の後ろに新しい id を足す
+    mark: Option<(String, usize, String)>,
 }
 
-struct TreeDir {
-    name: String,
-    path: String,
-    dirs: Vec<usize>,
-    files: Vec<(String, String, bool)>,
+/// `[[ノート#^` の補完の候補。`here` は、いま書いている行（そのブロックは出さない）
+fn block_items(
+    text: &str,
+    path: &str,
+    note: &str,
+    want: &str,
+    here: Option<usize>,
+) -> Vec<CompletionItem> {
+    block::blocks(text)
+        .into_iter()
+        .filter(|b| here.is_none_or(|l| !b.lines.contains(&l)))
+        .filter(|b| {
+            b.text.to_lowercase().contains(want)
+                || b.id
+                    .as_ref()
+                    .is_some_and(|i| i.to_lowercase().contains(want))
+        })
+        .take(12)
+        .map(|b| {
+            let mut label: String = b.text.chars().take(48).collect();
+            if label.len() < b.text.len() {
+                label.push('…');
+            }
+            CompletionItem {
+                label,
+                insert: format!("{note}#^{}", b.id.as_deref().unwrap_or("")),
+                detail: match &b.id {
+                    Some(id) => format!("^{id}"),
+                    None => "選ぶと、このブロックの終わりに目印（^id）を付けます".into(),
+                },
+                mark: b
+                    .id
+                    .is_none()
+                    .then(|| (path.to_string(), b.lines.start, b.text.clone())),
+            }
+        })
+        .collect()
 }
 
-fn build_tree(vault: &Vault) -> Vec<TreeDir> {
-    fn dir_index(tree: &mut Vec<TreeDir>, map: &mut HashMap<String, usize>, path: &str) -> usize {
-        if let Some(&i) = map.get(path) {
-            return i;
+/// 検索欄が空のときに見せるもの: 残した検索と、条件の書き方
+fn saved_searches(
+    ui: &mut egui::Ui,
+    searches: &[workspace::SavedSearch],
+    actions: &mut Vec<Action>,
+) {
+    if !searches.is_empty() {
+        ui.add_space(4.0);
+        ui.weak("残した検索");
+        for (i, s) in searches.iter().enumerate() {
+            let row = ui.selectable_label(false, &s.name).on_hover_text(&s.query);
+            if row.clicked() {
+                actions.push(Action::Search(s.query.clone()));
+            }
+            row.context_menu(|ui| {
+                if ui.button("条件や名前を変えて残す…").clicked() {
+                    actions.push(Action::Dialog(Dialog::SaveSearch {
+                        name: s.name.clone(),
+                        query: s.query.clone(),
+                    }));
+                }
+                if ui.button("消す").clicked() {
+                    actions.push(Action::RemoveSearch(i));
+                }
+            });
         }
-        let parent = dir_index(tree, map, parent_dir(path));
-        let i = tree.len();
-        tree.push(TreeDir {
-            name: file_name(path).to_string(),
-            path: path.to_string(),
-            dirs: Vec::new(),
-            files: Vec::new(),
-        });
-        tree[parent].dirs.push(i);
-        map.insert(path.to_string(), i);
-        i
     }
+    ui.add_space(8.0);
+    ui.weak("書き方（押すと欄に入ります）");
+    for (example, about) in [
+        ("りんご みかん", "どちらも含む"),
+        ("りんご OR みかん", "どちらかを含む"),
+        ("りんご -みかん", "みかんを含まない"),
+        ("\"赤い りんご\"", "この並びのまま"),
+        (
+            "line:(赤 りんご)",
+            "同じ行にある（section: は同じ見出しの下）",
+        ),
+        ("file:会議 tag:仕事", "名前とタグで絞る"),
+        ("/\\d{4}-\\d{2}/", "正規表現"),
+        ("task:todo due:week", "タスクを探す"),
+    ] {
+        let row = ui
+            .add(egui::Button::new(RichText::new(example).small()).frame(false))
+            .on_hover_text(about);
+        if row.clicked() {
+            actions.push(Action::Search(example.to_string()));
+        }
+        ui.add(egui::Label::new(RichText::new(format!("　{about}")).small().weak()).wrap());
+    }
+}
 
-    let mut tree = vec![TreeDir {
-        name: String::new(),
-        path: String::new(),
-        dirs: Vec::new(),
-        files: Vec::new(),
-    }];
-    let mut map = HashMap::from([(String::new(), 0)]);
-    for dir in vault.dirs() {
-        dir_index(&mut tree, &mut map, dir);
-    }
-    let notes = vault.notes().map(|n| (n.path.as_str(), true));
-    let files = vault.files().map(|f| (f, false));
-    for (path, note) in notes.chain(files) {
-        let i = dir_index(&mut tree, &mut map, parent_dir(path));
-        let name = file_name(path);
-        let name = if note {
-            name.strip_suffix(".md").unwrap_or(name)
-        } else {
-            name
-        };
-        tree[i]
-            .files
-            .push((name.to_string(), path.to_string(), note));
-    }
-    for dir in &mut tree {
-        dir.files.sort_by_cached_key(|f| f.0.to_lowercase());
-    }
-    tree
+/// 補完の候補に出したブロックを、いまの本文から探す（行がずれていたら、同じ文のもの）
+fn find_block(text: &str, line: usize, label: &str) -> Option<block::Block> {
+    let mut same: Vec<_> = block::blocks(text)
+        .into_iter()
+        .filter(|b| b.text == label && b.id.is_none())
+        .collect();
+    let i = (0..same.len()).min_by_key(|&i| same[i].lines.start.abs_diff(line))?;
+    Some(same.swap_remove(i))
 }
 
 pub struct App {
@@ -669,8 +923,22 @@ pub struct App {
     search_query: String,
     search_hits: Vec<NoteHit>,
     search_key: Option<(String, u64)>,
+    /// 検索の条件の書き間違い
+    search_errors: Vec<String>,
     focus_search: bool,
-    tree: Option<(u64, Vec<TreeDir>)>,
+    files: tree::FileList,
+    /// カレンダーで見ている月（1日）と、その月の印（日 → デイリーノートのパスと印）
+    calendar_month: chrono::NaiveDate,
+    calendar_marks: Option<((u64, chrono::NaiveDate), CalendarMarks)>,
+    tag_tree: Option<(u64, Vec<sidebar::TagNode>)>,
+    /// 使っていない添付ファイルの一覧
+    unused: Option<UnusedView>,
+    /// 閉じたタブ（新しいものが後ろ）
+    closed: Vec<ClosedTab>,
+    /// OS から落とされて、まだ行き先の決まっていないファイル
+    dropped: Option<(Vec<PathBuf>, Instant)>,
+    /// このフレームで行き先を決めるファイル
+    landing: Vec<PathBuf>,
     palette: Option<Palette>,
     completion: Option<Completion>,
     completion_dismissed: Option<usize>,
@@ -761,10 +1029,13 @@ pub struct App {
 
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>, vault_arg: Option<PathBuf>) -> Self {
-        let cfg = Config::load();
+        Self::with_config(&cc.egui_ctx, Config::load(), vault_arg)
+    }
+
+    fn with_config(ctx: &egui::Context, cfg: Config, vault_arg: Option<PathBuf>) -> Self {
         preview::set_features(&cfg.features);
         let font = fonts::install(
-            &cc.egui_ctx,
+            ctx,
             (!cfg.font_path.is_empty()).then(|| std::path::Path::new(&cfg.font_path)),
         );
         let mut app = Self {
@@ -777,8 +1048,19 @@ impl App {
             search_query: String::new(),
             search_hits: Vec::new(),
             search_key: None,
+            search_errors: Vec::new(),
             focus_search: false,
-            tree: None,
+            files: tree::FileList::default(),
+            calendar_month: chrono::Local::now()
+                .date_naive()
+                .with_day(1)
+                .unwrap_or_default(),
+            calendar_marks: None,
+            tag_tree: None,
+            unused: None,
+            closed: Vec::new(),
+            dropped: None,
+            landing: Vec::new(),
             palette: None,
             completion: None,
             completion_dismissed: None,
@@ -844,7 +1126,7 @@ impl App {
         let restore = vault_arg.as_ref().is_none_or(same);
         if let Some(path) = vault_arg.or_else(|| app.cfg.vault.clone()) {
             let (tabs, active) = (std::mem::take(&mut app.cfg.open_tabs), app.cfg.active_tab);
-            app.open_vault(path, &cc.egui_ctx);
+            app.open_vault(path, ctx);
             if restore {
                 for path in tabs {
                     app.open_note(&path, None);
@@ -1197,6 +1479,26 @@ impl App {
     }
 
     /// 現在のノートのカーソル位置に文字列を挿入する。
+    /// 編集中のノートを書き換え、カーソルを置く（Ctrl+Z で戻せる）
+    fn apply_edit(&mut self, ctx: &egui::Context, edit: &edit::Edit) {
+        let Some(path) = self.current().map(|t| t.path.clone()) else {
+            return;
+        };
+        if self.refuse_read_only(&path) {
+            return;
+        }
+        let tab = &mut self.tabs[self.active];
+        if tab.text[edit.range.clone()] != edit.insert {
+            let mut text = tab.text.clone();
+            edit.apply(&mut text);
+            replace_text_undoable(ctx, tab, text, edit.select.clone());
+        }
+        // `select` は画面の中央まで送ってしまうので、カーソルだけを置く
+        tab.select = None;
+        tab.place_cursor = Some(edit.select.end);
+        tab.focus = true;
+    }
+
     fn insert_at_cursor(&mut self, text: &str) {
         let Some(tab) = self.tabs.get_mut(self.active) else {
             return;
@@ -1233,7 +1535,10 @@ impl App {
         }
     }
 
-    fn follow_link(&mut self, target: &str, from: &str, ctx: &egui::Context) {
+    fn follow_link(&mut self, target: &str, from: &str) {
+        if editor::is_url(target) {
+            return self.open_url(target);
+        }
         let (target, heading) = match target.split_once('#') {
             Some((t, h)) => (t.trim(), Some(h)),
             None => (target.trim(), None),
@@ -1251,7 +1556,7 @@ impl App {
                 // 録音などの音声は、その場で鳴らす（もう一度で止める）
                 self.toggle_audio(&file);
             } else {
-                self.open_external(&file, ctx);
+                self.open_external(&file);
             }
         } else if !target.is_empty() {
             // Obsidianと同じく、存在しないリンクを開くとノートを作る
@@ -1424,104 +1729,312 @@ impl App {
         ));
     }
 
-    /// 開いているノートの見出しへ移動する。`a#b` のような入れ子の指定は最後の見出しで探す。
+    /// ノートのブロックの終わりに `^id` を書き足す（リンクの補完で選んだとき）。
+    /// タブで開いていれば編集中の本文に、そうでなければファイルに書く
+    fn mark_block(&mut self, path: &str, line: usize, label: &str, id: &str) {
+        let Some(vault) = self.vault.as_mut() else {
+            return;
+        };
+        let tab = self.tabs.iter_mut().find(|t| t.path == path);
+        let source = match &tab {
+            Some(t) => Some(t.text.clone()),
+            None => vault.disk_text(path),
+        };
+        let Some(mut text) = source else {
+            self.toast(format!("ノートが見つかりません: {path}"));
+            return;
+        };
+        let Some((at, insert)) = find_block(&text, line, label).map(|b| b.add_id(&text, id)) else {
+            self.toast("リンク先のブロックが見つからないので、目印（^id）を付けられませんでした");
+            return;
+        };
+        text.insert_str(at, &insert);
+        match tab {
+            Some(tab) => {
+                tab.set_text(text);
+                tab.dirty = true;
+                tab.edited_at = Some(Instant::now());
+            }
+            None => {
+                let done = vault.write_note(path, &text);
+                self.generation += 1;
+                if let Err(e) = done {
+                    self.toast(format!("目印（^id）を付けられませんでした: {e:#}"));
+                }
+            }
+        }
+    }
+
+    /// 開いているノートの、見出しか `^id` のブロックへ移動する。`a#b` のような入れ子の指定は最後の見出しで探す。
     fn jump_to_heading(&mut self, path: &str, heading: &str) {
-        let want = heading
-            .rsplit('#')
-            .next()
-            .unwrap_or(heading)
-            .trim()
-            .to_lowercase();
         let Some(tab) = self.tabs.iter_mut().find(|t| t.path == path) else {
             return;
         };
-        let line = parse::parse(&tab.text)
-            .headings
-            .into_iter()
-            .find(|h| h.text.trim().to_lowercase() == want)
-            .map(|h| h.line);
-        match line {
-            Some(line) => tab.jump = Some(line),
+        match block::section(&tab.text, heading) {
+            Some(lines) => tab.jump = Some(lines.start),
+            None if heading.trim().is_empty() => {}
+            None if heading.trim_start().starts_with('^') => {
+                self.toast(format!("ブロックが見つかりません: {heading}"));
+            }
             None => self.toast(format!("見出しが見つかりません: {heading}")),
         }
     }
 
-    fn open_external(&mut self, rel: &str, ctx: &egui::Context) {
-        if let Some(vault) = &self.vault {
-            let abs = vault.abs(rel).display().to_string().replace('\\', "/");
-            let slash = if abs.starts_with('/') { "" } else { "/" };
-            ctx.open_url(egui::OpenUrl::new_tab(format!("file://{slash}{abs}")));
+    /// ファイルを既定のアプリで開く
+    fn open_external(&mut self, rel: &str) {
+        use crate::open::{file, Opened};
+        let Some(vault) = &self.vault else { return };
+        match file(&vault.abs(rel)) {
+            Opened::Yes => {}
+            Opened::Revealed => self.toast(format!(
+                "プログラムとして動くファイルなので、開かずに場所を見せました: {rel}"
+            )),
+            Opened::No => self.toast(format!("開けません: {rel}")),
+        }
+    }
+
+    /// URL を既定のブラウザで開く
+    fn open_url(&mut self, url: &str) {
+        if !crate::open::url(url) {
+            self.toast(format!("開けない URL です: {url}"));
         }
     }
 
     fn rename(&mut self, old: &str, new: &str) {
+        self.rename_all(&[(old.to_string(), new.to_string())]);
+    }
+
+    fn rename_heading(&mut self, path: &str, line: usize, old: &str, new: &str) {
         self.save_all();
         let Some(vault) = self.vault.as_mut() else {
             return;
         };
-        match vault.rename(old, new) {
+        // 確認の窓を開いている間に、外部で変わっていたらやめる
+        vault.reload(path);
+        let same = vault.note(path).is_some_and(|n| {
+            let mut headings = n.parsed.headings.iter();
+            headings.any(|h| h.line == line && h.text == old)
+        });
+        if !same {
+            self.toast("ノートが変わったため、見出しを改名しませんでした");
+            return;
+        }
+        match vault.rename_heading(path, line, new) {
             Ok(done) => {
                 self.generation += 1;
-                let new = new.trim().trim_matches('/');
-                for tab in &mut self.tabs {
-                    if tab.path == old {
-                        tab.path = [new.to_string(), format!("{new}.md")]
-                            .into_iter()
-                            .find(|p| vault.note(p).is_some())
-                            .unwrap_or_else(|| new.to_string());
-                    } else if let Some(rest) =
-                        tab.path.strip_prefix(old).filter(|r| r.starts_with('/'))
-                    {
-                        tab.path = format!("{new}{rest}");
-                    }
-                }
-                let new_path = [new.to_string(), format!("{new}.md")]
-                    .into_iter()
-                    .find(|p| vault.note(p).is_some() || vault.abs(p).is_dir())
-                    .unwrap_or_else(|| new.to_string());
-                self.workspace.renamed(old, &new_path);
-                self.panes
-                    .rename(|p| workspace::moved_path(p, old, &new_path));
-                for (path, _) in self.nav_back.iter_mut().chain(self.nav_forward.iter_mut()) {
-                    if let Some(moved) = workspace::moved_path(path, old, &new_path) {
-                        *path = moved;
-                    }
-                }
-                self.save_workspace();
                 self.sync_tabs();
-                let mut msg = Vec::new();
-                if !done.updated.is_empty() {
-                    msg.push(format!(
-                        "{}件のノートのリンクを更新しました",
-                        done.updated.len()
-                    ));
+                let others = done.updated.iter().filter(|p| *p != path).count();
+                let mut msg = vec!["見出しを改名しました".to_string()];
+                if others > 0 {
+                    msg.push(format!("ほかの{others}件のノートのリンクを更新しました"));
                 }
                 msg.extend(skipped_message(&done.skipped));
-                if !msg.is_empty() {
-                    self.toast(msg.join("\n"));
-                }
+                self.toast(msg.join("\n"));
             }
             Err(e) => self.toast(format!("改名できません: {e:#}")),
         }
     }
 
-    fn delete(&mut self, path: &str) {
+    /// 選んだファイルとフォルダを、フォルダ `dir` へ移す（リンクは追従する）
+    fn move_files(&mut self, paths: &[String], dir: &str) {
+        let dir = dir.trim().replace('\\', "/");
+        let dir = dir.trim_matches('/');
+        let moves: Vec<(String, String)> = tree::outermost(paths)
+            .into_iter()
+            .filter(|p| parent_dir(p) != dir)
+            .map(|p| {
+                let name = file_name(&p).to_string();
+                let new = if dir.is_empty() {
+                    name
+                } else {
+                    format!("{dir}/{name}")
+                };
+                (p, new)
+            })
+            .collect();
+        if moves
+            .iter()
+            .any(|(old, new)| new.starts_with(&format!("{old}/")))
+        {
+            self.toast("フォルダを、それ自身の中には移せません");
+            return;
+        }
+        if let Some(vault) = &self.vault {
+            if let Some((_, taken)) = moves.iter().find(|(_, new)| vault.abs(new).exists()) {
+                self.toast(format!("移せません。同じ名前のものがあります: {taken}"));
+                return;
+            }
+        }
+        if !moves.is_empty() && self.rename_all(&moves) {
+            self.files.selected.clear();
+        }
+    }
+
+    /// ファイルとフォルダを移し、開いているタブや履歴を合わせる。移せたら true
+    fn rename_all(&mut self, moves: &[(String, String)]) -> bool {
+        self.save_all();
+        let Some(vault) = self.vault.as_mut() else {
+            return false;
+        };
+        let done = match vault.rename_all(moves) {
+            Ok(done) => done,
+            Err(e) => {
+                self.toast(format!("改名できません: {e:#}"));
+                return false;
+            }
+        };
+        self.generation += 1;
+        for (old, new) in moves {
+            let old = old.trim_matches('/');
+            let new = new.trim().replace('\\', "/");
+            let new = new.trim_matches('/');
+            // `.md` を省いて改名したら、補われている
+            let new = [new.to_string(), format!("{new}.md")]
+                .into_iter()
+                .find(|p| vault.note(p).is_some() || vault.abs(p).exists())
+                .unwrap_or_else(|| new.to_string());
+            for tab in &mut self.tabs {
+                if let Some(moved) = workspace::moved_path(&tab.path, old, &new) {
+                    tab.path = moved;
+                }
+            }
+            self.workspace.renamed(old, &new);
+            self.panes.rename(|p| workspace::moved_path(p, old, &new));
+            let visited = self.nav_back.iter_mut().chain(self.nav_forward.iter_mut());
+            let closed = self.closed.iter_mut().map(|c| &mut c.path);
+            for path in visited.map(|(path, _)| path).chain(closed) {
+                if let Some(moved) = workspace::moved_path(path, old, &new) {
+                    *path = moved;
+                }
+            }
+        }
+        self.save_workspace();
+        self.sync_tabs();
+        let mut msg = Vec::new();
+        if let [(_, new)] = moves {
+            if parent_dir(&moves[0].0) != parent_dir(new) {
+                msg.push(format!("移しました: {new}"));
+            }
+        } else {
+            msg.push(format!("{}件を移しました", moves.len()));
+        }
+        if !done.updated.is_empty() {
+            msg.push(format!(
+                "{}件のノートのリンクを更新しました",
+                done.updated.len()
+            ));
+        }
+        msg.extend(skipped_message(&done.skipped));
+        if !msg.is_empty() {
+            self.toast(msg.join("\n"));
+        }
+        true
+    }
+
+    fn delete(&mut self, paths: &[String]) {
         let Some(vault) = self.vault.as_mut() else {
             return;
         };
-        match trash::delete(vault.abs(path)) {
-            Ok(()) => {
-                vault.rescan();
-                self.generation += 1;
+        let mut gone = Vec::new();
+        let mut failed = None;
+        for path in tree::outermost(paths) {
+            match trash::delete(vault.abs(&path)) {
+                Ok(()) => gone.push(path),
+                Err(e) => failed = failed.or(Some(format!("{path}: {e}"))),
+            }
+        }
+        if !gone.is_empty() {
+            vault.rescan();
+            self.generation += 1;
+            for path in &gone {
                 let prefix = format!("{path}/");
                 self.tabs
-                    .retain(|t| t.path != path && !t.path.starts_with(&prefix));
-                self.active = self.active.min(self.tabs.len().saturating_sub(1));
+                    .retain(|t| t.path != *path && !t.path.starts_with(&prefix));
                 self.workspace.removed(path);
-                self.save_workspace();
-                self.toast(format!("ゴミ箱へ移動しました: {path}"));
             }
-            Err(e) => self.toast(format!("ゴミ箱へ移動できません: {e}")),
+            self.active = self.active.min(self.tabs.len().saturating_sub(1));
+            self.save_workspace();
+        }
+        self.toast(match (failed, gone.as_slice()) {
+            (Some(e), _) => format!("ゴミ箱へ移動できません: {e}"),
+            (None, [one]) => format!("ゴミ箱へ移動しました: {one}"),
+            (None, many) => format!("{}件をゴミ箱へ移動しました", many.len()),
+        });
+    }
+
+    /// OS から落とされたファイルを、フォルダ `dir` へ写す
+    fn import_files(&mut self, paths: &[PathBuf], dir: &str) {
+        let Some(vault) = self.vault.as_mut() else {
+            return;
+        };
+        let mut added = 0;
+        let mut failed = None;
+        for path in paths {
+            if vault.rel(path).is_some() {
+                failed = Some("すでに vault の中にあります".to_string());
+                continue;
+            }
+            match vault.import(path, dir) {
+                Ok(_) => added += 1,
+                Err(e) => failed = Some(format!("{e:#}")),
+            }
+        }
+        if added > 0 {
+            self.generation += 1;
+        }
+        self.toast(match failed {
+            Some(e) => format!("{added}件を取り込みました。取り込めないものがあります: {e}"),
+            None => format!("{added}件を取り込みました"),
+        });
+    }
+
+    /// OS から落とされたファイルを添付フォルダに写し、開いているノートのカーソルの位置に埋め込む
+    fn attach_files(&mut self, paths: &[PathBuf], ctx: &egui::Context) {
+        let Some(note) = self.current().map(|t| t.path.clone()) else {
+            return self.import_files(paths, "");
+        };
+        if self.refuse_read_only(&note) {
+            return;
+        }
+        let Some(vault) = self.vault.as_mut() else {
+            return;
+        };
+        let mut links = Vec::new();
+        let mut failed = None;
+        for path in paths {
+            let name = path
+                .file_name()
+                .map_or(String::new(), |n| n.to_string_lossy().into());
+            // vault の中のファイルなら、写さずにそれを指す
+            let rel = match vault.rel(path).filter(|_| path.is_file()) {
+                Some(rel) => Ok(rel),
+                None => {
+                    let to = vault.attachment_path(&note, &name);
+                    vault.import(path, parent_dir(&to))
+                }
+            };
+            match rel {
+                Ok(rel) => links.push(embed_link(vault, &rel, &note)),
+                Err(e) => failed = Some(format!("{e:#}")),
+            }
+        }
+        if !links.is_empty() {
+            self.generation += 1;
+            let tab = &self.tabs[self.active];
+            let at = tab.cursor.min(tab.text.len());
+            let insert = links.join("\n");
+            let end = at + insert.len();
+            self.apply_edit(
+                ctx,
+                &edit::Edit {
+                    range: at..at,
+                    insert,
+                    select: end..end,
+                },
+            );
+        }
+        if let Some(e) = failed {
+            self.toast(format!("添付できないものがあります: {e}"));
         }
     }
 
@@ -1564,19 +2077,62 @@ impl App {
                     template: None,
                 });
             }
-            Command::Daily => {
-                if let Some(vault) = self.vault.as_mut() {
-                    match vault.daily() {
-                        Ok(path) => {
-                            self.generation += 1;
-                            self.open_note(&path, None);
-                        }
-                        Err(e) => self.toast(format!("デイリーノートを作成できません: {e:#}")),
-                    }
-                }
-            }
+            Command::Daily => self.open_daily(chrono::Local::now().date_naive()),
             Command::Save => self.save_all(),
             Command::CloseTab => self.close_in(self.panes.focused, self.active),
+            Command::CloseOthers => {
+                if let Some(path) = current {
+                    self.close_others(self.panes.focused, &path);
+                }
+            }
+            Command::ReopenTab => self.reopen_tab(),
+            Command::Print => {
+                self.save_all();
+                let (Some(path), Some(vault)) = (current, self.vault.as_ref()) else {
+                    self.toast("ノートを開いてから使ってください");
+                    return;
+                };
+                match vault.write_print(&path) {
+                    Ok(file) => {
+                        let msg = match crate::open::file(&file) {
+                            crate::open::Opened::Yes => {
+                                "ブラウザで開きました。ブラウザの印刷（Ctrl+P）から、PDF にもできます"
+                                    .to_string()
+                            }
+                            _ => format!("ブラウザを開けません。書き出した HTML: {}", file.display()),
+                        };
+                        self.toast(msg);
+                    }
+                    Err(e) => self.toast(format!("書き出せません: {e:#}")),
+                }
+            }
+            Command::UnusedFiles => {
+                self.save_all();
+                if let Some(vault) = self.vault.as_mut() {
+                    // 外部で足された埋め込みを見落とさないように、読み直してから探す
+                    vault.rescan();
+                    self.generation += 1;
+                    let files = robsidian_core::unused::find(vault);
+                    self.unused = Some(UnusedView::new(files));
+                }
+                self.sync_tabs();
+            }
+            Command::TogglePin => {
+                if let Some(path) = current {
+                    self.panes.toggle_pin(&path);
+                }
+            }
+            Command::RenameHeading => {
+                let Some(tab) = self.current() else { return };
+                let at = tab.cursor.min(tab.text.len());
+                let line = tab.text[..at].matches('\n').count();
+                // カーソルのある節の見出し
+                let headings = parse::parse(&tab.text).headings;
+                match headings.into_iter().rfind(|h| h.line <= line) {
+                    Some(h) => self.dialog = Some(Dialog::rename_heading(&tab.path, &h)),
+                    None => self.toast("カーソルの位置より上に見出しがありません"),
+                }
+            }
             Command::NextTab | Command::PrevTab => {
                 // 同じペインのタブを順に
                 let next = self.current().and_then(|t| {
@@ -1594,10 +2150,11 @@ impl App {
             Command::ToggleRight => self.cfg.show_right = !self.cfg.show_right,
             Command::FollowLink => {
                 if let Some(tab) = self.current() {
-                    if let Some(target) = editor::link_at(&tab.text, tab.cursor.min(tab.text.len()))
+                    if let Some(target) =
+                        editor::follow_at(&tab.text, tab.cursor.min(tab.text.len()))
                     {
                         let from = tab.path.clone();
-                        self.follow_link(&target, &from, ctx);
+                        self.follow_link(&target, &from);
                     }
                 }
             }
@@ -1611,7 +2168,7 @@ impl App {
             }
             Command::Delete => {
                 if let Some(path) = current {
-                    self.dialog = Some(Dialog::Delete { path });
+                    self.dialog = Some(Dialog::Delete { paths: vec![path] });
                 }
             }
             Command::History => {
@@ -1814,6 +2371,31 @@ impl App {
                     selected: 0,
                     slash: None,
                 });
+            }
+            Command::Fold(op) => {
+                if let Some(tab) = self.tabs.get_mut(self.active) {
+                    let at = tab.cursor.min(tab.text.len());
+                    if let Some(to) = tab.folds.apply(&tab.text, at, op) {
+                        tab.place_cursor = Some(to);
+                    }
+                    tab.focus = true;
+                }
+            }
+            Command::InsertTable => {
+                if current.is_some() {
+                    self.dialog = Some(Dialog::InsertTable {
+                        rows: 2,
+                        columns: 3,
+                    });
+                }
+            }
+            Command::Table(op) => {
+                let Some(tab) = self.current() else { return };
+                match table::apply(&tab.text, tab.cursor.min(tab.text.len()), op) {
+                    Some(Ok(edit)) => self.apply_edit(ctx, &edit),
+                    Some(Err(e)) => self.toast(e),
+                    None => self.toast("表の中にカーソルを置いてください"),
+                }
             }
             Command::SaveLayout => {
                 self.dialog = Some(Dialog::SaveLayout {
@@ -2107,6 +2689,7 @@ impl App {
                                 insert: i.insert.unwrap_or_else(|| i.label.clone()),
                                 label: i.label,
                                 detail: i.detail.unwrap_or_default(),
+                                mark: None,
                             })
                             .collect();
                         c.selected = 0;
@@ -2525,6 +3108,21 @@ impl App {
         }
     }
 
+    fn unused_ui(&mut self, ctx: &egui::Context) {
+        let (Some(view), Some(vault)) = (self.unused.as_mut(), self.vault.as_ref()) else {
+            return;
+        };
+        match view.show(ctx, vault) {
+            None => {}
+            Some(unused_view::Outcome::Close) => self.unused = None,
+            Some(unused_view::Outcome::Open(path)) => self.open_external(&path),
+            Some(unused_view::Outcome::Delete(paths)) => {
+                self.unused = None;
+                self.delete(&paths);
+            }
+        }
+    }
+
     fn history_ui(&mut self, ctx: &egui::Context) {
         let Some(view) = self.history.as_mut() else {
             return;
@@ -2743,13 +3341,8 @@ impl App {
             return;
         }
         self.generation += 1;
-        // ファイル名だけで一意に辿れるならObsidianと同じく名前だけで書く
-        let shown = if vault.resolve_file(file_name(&rel), &path) == Some(rel.as_str()) {
-            file_name(&rel).to_string()
-        } else {
-            rel.clone()
-        };
-        self.insert_at_cursor(&format!("![[{shown}]]"));
+        let link = embed_link(vault, &rel, &path);
+        self.insert_at_cursor(&link);
     }
 
     /// 録音を止めて添付フォルダに WAV で保存し、録音を始めたノートに埋め込む。
@@ -3218,6 +3811,7 @@ impl App {
     fn vim_command(&mut self, cmd: vim::Cmd, ctx: &egui::Context) {
         match cmd {
             vim::Cmd::Save => self.save_tab(self.active),
+            vim::Cmd::Fold(op) => self.run(Command::Fold(op), ctx),
             vim::Cmd::Close => self.close_tab(self.active),
             vim::Cmd::SaveClose => {
                 self.save_tab(self.active);
@@ -3385,7 +3979,9 @@ impl App {
             let tab = &self.tabs[i];
             let selected = current.as_ref() == Some(path) && !(focused && self.show_graph);
             let mark = if tab.dirty { " ●" } else { "" };
-            let title = format!("{}{mark}", tab.title());
+            let pinned = self.panes.pinned.contains(path);
+            let pin = if pinned { "📌 " } else { "" };
+            let title = format!("{pin}{}{mark}", tab.title());
             let drag = ui.dnd_drag_source(
                 egui::Id::unique(("tab-drag", path, pane)),
                 TabDrag(path.clone(), pane),
@@ -3422,8 +4018,15 @@ impl App {
                 actions.push(Action::CloseIn(pane, i));
             }
             label.context_menu(|ui| {
-                if ui.button("閉じる").clicked() {
+                if !pinned && ui.button("閉じる").clicked() {
                     actions.push(Action::CloseIn(pane, i));
+                }
+                if ui.button("ほかのタブを閉じる").clicked() {
+                    actions.push(Action::CloseOthers(pane, path.clone()));
+                }
+                let name = if pinned { "固定を外す" } else { "固定" };
+                if ui.button(name).clicked() {
+                    actions.push(Action::TogglePin(path.clone()));
                 }
                 if self.cfg.features.bookmarks && ui.button("ブックマークに追加 / 解除").clicked()
                 {
@@ -3441,6 +4044,7 @@ impl App {
                 }
             });
             if selected
+                && !pinned
                 && ui
                     .small_button("×")
                     .on_hover_text("閉じる (Ctrl+W)")
@@ -3636,10 +4240,121 @@ impl App {
     }
 
     /// そのペインのタブを閉じる。同じノートをほかのペインにも出していれば、このペインから除くだけ
+    /// その日のデイリーノートを（無ければ作って）開く
+    fn open_daily(&mut self, date: chrono::NaiveDate) {
+        let Some(vault) = self.vault.as_mut() else {
+            return;
+        };
+        match vault.daily_on(date) {
+            Ok(path) => {
+                self.generation += 1;
+                self.open_note(&path, None);
+            }
+            Err(e) => self.toast(format!("デイリーノートを作成できません: {e:#}")),
+        }
+    }
+
+    /// vault 全体でタグを改名する（子タグも）
+    fn rename_tag(&mut self, old: &str, new: &str) {
+        self.save_all();
+        let Some(vault) = self.vault.as_mut() else {
+            return;
+        };
+        match vault.rename_tag(old, new) {
+            Ok(done) => {
+                self.generation += 1;
+                self.sync_tabs();
+                let mut msg = vec![format!(
+                    "{}件のノートのタグを変えました",
+                    done.updated.len()
+                )];
+                msg.extend(skipped_message(&done.skipped));
+                self.toast(msg.join("\n"));
+            }
+            Err(e) => self.toast(format!("タグを改名できません: {e:#}")),
+        }
+    }
+
+    /// 固定したタブは閉じない
+    fn refuse_pinned(&mut self, path: &str) -> bool {
+        let pinned = self.panes.pinned.contains(path);
+        if pinned {
+            self.toast("固定したタブです。閉じるには、タブの右クリックで固定を外してください");
+        }
+        pinned
+    }
+
+    /// 閉じるタブを、開き直せるように覚える
+    fn remember_closed(&mut self, pane: usize, path: &str) {
+        const KEEP: usize = 20;
+        let Some(tab) = self.tabs.iter().find(|t| t.path == path) else {
+            return;
+        };
+        let index = self.panes.tabs(pane).iter().position(|t| t == path);
+        self.closed.push(ClosedTab {
+            path: path.to_string(),
+            pane,
+            index: index.unwrap_or(usize::MAX),
+            cursor: tab.cursor,
+        });
+        if self.closed.len() > KEEP {
+            self.closed.remove(0);
+        }
+    }
+
+    /// 最後に閉じたタブを、元のペインとカーソルの位置で開き直す
+    fn reopen_tab(&mut self) {
+        while let Some(closed) = self.closed.pop() {
+            let path = &closed.path;
+            let exists = self.vault.as_ref().is_some_and(|v| v.note(path).is_some());
+            // 元のペインを閉じていたら、いまのペインで開く
+            let pane = if self.panes.panes.contains_key(&closed.pane) {
+                closed.pane
+            } else {
+                self.panes.focused
+            };
+            // その後で消したものと、もう開いているものは飛ばす
+            if !exists || self.panes.contains(pane, path) {
+                continue;
+            }
+            self.panes.insert(pane, closed.index, path);
+            self.panes.focused = pane;
+            self.open_note(path, None);
+            let tab = &mut self.tabs[self.active];
+            tab.place_cursor = Some(closed.cursor.min(tab.text.len()));
+            return;
+        }
+        self.toast("開き直せるタブはありません");
+    }
+
+    /// `path` のほかのタブを、そのペインから閉じる（固定したものは残す）
+    fn close_others(&mut self, pane: usize, path: &str) {
+        let others: Vec<String> = self
+            .panes
+            .tabs(pane)
+            .iter()
+            .filter(|p| *p != path && !self.panes.pinned.contains(*p))
+            .cloned()
+            .collect();
+        for other in others {
+            if let Some(i) = self.tabs.iter().position(|t| t.path == other) {
+                self.close_in(pane, i);
+            }
+        }
+        if let Some(i) = self.tabs.iter().position(|t| t.path == path) {
+            self.active = i;
+            self.panes.focused = pane;
+        }
+    }
+
     fn close_in(&mut self, pane: usize, idx: usize) {
         let Some(path) = self.tabs.get(idx).map(|t| t.path.clone()) else {
             return;
         };
+        if self.refuse_pinned(&path) {
+            return;
+        }
+        self.remember_closed(pane, &path);
         if self.panes.count(&path) <= 1 {
             return self.close_tab(idx);
         }
@@ -3700,8 +4415,8 @@ impl App {
                 self.base_view = None;
                 self.show_graph = false;
             }
-            Action::OpenExternal(path) => self.open_external(&path, ctx),
-            Action::FollowLink { target, from } => self.follow_link(&target, &from, ctx),
+            Action::OpenExternal(path) => self.open_external(&path),
+            Action::FollowLink { target, from } => self.follow_link(&target, &from),
             Action::PlayAudio(path) => self.toggle_audio(&path),
             Action::RunPlugin(pi, ci) => self.run_plugin(pi, ci, ctx),
             Action::NewCanvas => {
@@ -3720,7 +4435,19 @@ impl App {
                     self.completion = None;
                 }
             }
+            Action::Daily(date) => {
+                let missing = self.vault.as_ref().and_then(|v| {
+                    let path = v.daily_path(date);
+                    (!v.abs(&path).exists()).then_some(path)
+                });
+                match missing {
+                    Some(path) => self.dialog = Some(Dialog::CreateDaily { date, path }),
+                    None => self.open_daily(date),
+                }
+            }
             Action::CloseIn(pane, i) => self.close_in(pane, i),
+            Action::CloseOthers(pane, path) => self.close_others(pane, &path),
+            Action::TogglePin(path) => self.panes.toggle_pin(&path),
             Action::SplitWith(path, from, target, dir) => {
                 let id = self.panes.split_with(&path, from, target, dir);
                 self.focus_pane(id);
@@ -3735,6 +4462,43 @@ impl App {
             }
             Action::ClosePane(id) => self.close_pane(id),
             Action::RenameProperty(old, new) => self.rename_property(&old, &new, ctx),
+            Action::MoveFiles(paths, dir) => self.move_files(&paths, &dir),
+            Action::Import(paths, dir) => self.import_files(&paths, &dir),
+            Action::Attach(paths) => self.attach_files(&paths, ctx),
+            Action::Duplicate(path) => {
+                self.save_all();
+                let Some(vault) = self.vault.as_mut() else {
+                    return;
+                };
+                match vault.duplicate(&path) {
+                    Ok(copy) => {
+                        self.generation += 1;
+                        if is_note_path(&copy) {
+                            self.open_note(&copy, None);
+                        }
+                        self.toast(format!("複製しました: {copy}"));
+                    }
+                    Err(e) => self.toast(format!("複製できません: {e:#}")),
+                }
+            }
+            Action::RevealInOs(path) => {
+                let Some(vault) = &self.vault else { return };
+                if !crate::open::reveal(&vault.abs(&path)) {
+                    self.toast("OS のファイル一覧を開けません");
+                }
+            }
+            Action::RemoveSearch(i) => {
+                if i < self.workspace.searches.len() {
+                    self.workspace.searches.remove(i);
+                    self.save_workspace();
+                }
+            }
+            Action::MarkBlock {
+                path,
+                line,
+                text,
+                id,
+            } => self.mark_block(&path, line, &text, &id),
             Action::PluginComplete {
                 plugin,
                 id,
@@ -4103,23 +4867,74 @@ impl App {
                     {
                         actions.push(Action::Run(Command::Daily));
                     }
+                    ui.menu_button("並び", |ui| {
+                        for sort in FileSort::ALL {
+                            if ui
+                                .selectable_label(self.cfg.file_sort == sort, sort.label())
+                                .clicked()
+                            {
+                                self.cfg.file_sort = sort;
+                                self.cfg.save();
+                                ui.close();
+                            }
+                        }
+                    })
+                    .response
+                    .on_hover_text("ファイルの並び順");
                 });
                 ui.add_space(2.0);
-                if self
-                    .tree
-                    .as_ref()
-                    .is_none_or(|(g, _)| *g != self.generation)
-                {
-                    self.tree = Some((self.generation, build_tree(vault)));
+                if self.cfg.features.daily_notes {
+                    egui::Panel::bottom("calendar").show(ui, |ui| {
+                        ui.add_space(2.0);
+                        let arrow = if self.cfg.show_calendar { "⏷" } else { "⏵" };
+                        let title = RichText::new(format!("{arrow} カレンダー"));
+                        if ui.selectable_label(false, title).clicked() {
+                            self.cfg.show_calendar = !self.cfg.show_calendar;
+                            self.cfg.save();
+                        }
+                        if !self.cfg.show_calendar {
+                            return;
+                        }
+                        let key = (self.generation, self.calendar_month);
+                        if self.calendar_marks.as_ref().is_none_or(|(k, _)| *k != key) {
+                            self.calendar_marks =
+                                Some((key, calendar_marks(vault, self.calendar_month)));
+                        }
+                        let marks = self.calendar_marks.as_ref().map(|(_, m)| m);
+                        // デイリーノートを開いていれば、その日を選んだ見た目にする
+                        let open = marks.and_then(|m| {
+                            let day = m
+                                .iter()
+                                .find(|(_, (path, _))| active == Some(path.as_str()));
+                            day.map(|(date, _)| *date)
+                        });
+                        let colors = editor::Colors::new(ui.visuals().dark_mode);
+                        let month = &mut self.calendar_month;
+                        let mark = |date| {
+                            marks
+                                .and_then(|m| m.get(&date))
+                                .map_or_else(Default::default, |(_, mark)| *mark)
+                        };
+                        if let Some(date) = sidebar::calendar(ui, month, open, &colors, mark) {
+                            actions.push(Action::Daily(date));
+                        }
+                        ui.add_space(4.0);
+                    });
                 }
-                let Some((_, tree)) = &self.tree else { return };
-                ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-                    tree_ui(ui, tree, 0, active, actions, vault, &mut self.hover_cache);
-                });
+                self.files.show(
+                    ui,
+                    vault,
+                    self.generation,
+                    &self.cfg,
+                    active,
+                    &self.landing,
+                    actions,
+                    &mut self.hover_cache,
+                );
             }
             LeftTab::Search => {
                 let edit = TextEdit::singleline(&mut self.search_query)
-                    .hint_text("検索  例: rust tag:memo \"完全一致\"")
+                    .hint_text("検索  例: rust -古い tag:memo")
                     .desired_width(f32::INFINITY);
                 let response = ui.add(edit);
                 if std::mem::take(&mut self.focus_search) {
@@ -4128,10 +4943,44 @@ impl App {
                 let key = (self.search_query.clone(), self.generation);
                 if self.search_key.as_ref() != Some(&key) {
                     self.search_hits = search::search(vault, &self.search_query, 200);
+                    self.search_errors = search::query_errors(&self.search_query);
                     self.search_key = Some(key);
                 }
-                if !self.search_query.trim().is_empty() {
+                let query = self.search_query.trim();
+                if query.is_empty() {
+                    ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+                        saved_searches(ui, &self.workspace.searches, actions);
+                    });
+                    return;
+                }
+                ui.horizontal(|ui| {
                     ui.weak(format!("{}件のノート", self.search_hits.len()));
+                    let saved = self.workspace.searches.iter().find(|s| s.query == query);
+                    match saved {
+                        Some(s) => {
+                            ui.weak(format!("・{}", s.name))
+                                .on_hover_text("この条件は、この名前で残してあります");
+                        }
+                        None => {
+                            if ui
+                                .small_button("残す…")
+                                .on_hover_text("この条件に名前を付けて残す")
+                                .clicked()
+                            {
+                                actions.push(Action::Dialog(Dialog::SaveSearch {
+                                    name: query.chars().take(30).collect(),
+                                    query: query.to_string(),
+                                }));
+                            }
+                        }
+                    }
+                });
+                if !self.search_errors.is_empty() {
+                    let text = format!("解釈できない条件: {}", self.search_errors.join("、"));
+                    let text = RichText::new(text)
+                        .small()
+                        .color(ui.visuals().warn_fg_color);
+                    ui.add(egui::Label::new(text).wrap());
                 }
                 let colors = self.theme.colors(self.cfg.dark);
                 ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
@@ -4204,7 +5053,13 @@ impl App {
                 } else {
                     "task:todo"
                 };
-                let query = format!("{status} sort:due {}", self.task_filter);
+                // 絞り込みに `task:` があれば、それに任せる
+                let filter = &self.task_filter;
+                let query = if filter.contains("task:") {
+                    format!("sort:due {filter}")
+                } else {
+                    format!("{status} sort:due ({filter})")
+                };
                 let key = (self.generation, query.clone(), today);
                 if self.task_cache.as_ref().is_none_or(|(k, _)| *k != key) {
                     let tasks = match search::run_query(vault, &query, today) {
@@ -4317,18 +5172,27 @@ impl App {
             }
             LeftTab::Tags => {
                 ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-                    let tags = vault.tags();
-                    if tags.is_empty() {
+                    if self
+                        .tag_tree
+                        .as_ref()
+                        .is_none_or(|(g, _)| *g != self.generation)
+                    {
+                        let tree = sidebar::tag_tree(&vault.tags());
+                        self.tag_tree = Some((self.generation, tree));
+                    }
+                    let tree = self.tag_tree.as_ref().map_or(&[][..], |(_, t)| t);
+                    if tree.is_empty() {
                         ui.weak("タグはまだありません");
                     }
-                    for (tag, notes) in tags {
-                        if ui
-                            .selectable_label(false, format!("#{tag}  ({})", notes.len()))
-                            .clicked()
-                        {
-                            actions.push(Action::Search(format!("tag:{tag}")));
-                        }
-                    }
+                    let mut event = None;
+                    sidebar::tag_tree_ui(ui, tree, &mut event);
+                    actions.extend(event.map(|e| match e {
+                        sidebar::TagEvent::Search(tag) => Action::Search(format!("tag:{tag}")),
+                        sidebar::TagEvent::Rename(old) => Action::Dialog(Dialog::RenameTag {
+                            new: old.clone(),
+                            old,
+                        }),
+                    }));
                 });
             }
         }
@@ -4652,9 +5516,16 @@ impl App {
             for h in headings {
                 ui.horizontal(|ui| {
                     ui.add_space(f32::from(h.level.saturating_sub(1)) * 10.0);
-                    if ui.selectable_label(false, &h.text).clicked() {
+                    let row = ui.selectable_label(false, &h.text);
+                    if row.clicked() {
                         actions.push(Action::Open(tab.path.clone(), Some(h.line)));
                     }
+                    row.context_menu(|ui| {
+                        if ui.button("見出しを改名…").clicked() {
+                            let dialog = Dialog::rename_heading(&tab.path, h);
+                            actions.push(Action::Dialog(dialog));
+                        }
+                    });
                 });
             }
         });
@@ -4764,8 +5635,7 @@ impl App {
                 }
                 Some(Outcome::OpenUrl(url)) => ui.ctx().open_url(egui::OpenUrl::new_tab(url)),
                 Some(Outcome::OpenExternal(path)) => {
-                    let ctx = ui.ctx().clone();
-                    self.open_external(&path, &ctx);
+                    self.open_external(&path);
                 }
                 Some(Outcome::Close) => self.canvas_view = None,
                 None => {}
@@ -4790,8 +5660,7 @@ impl App {
                     actions.push(Action::Open(path, None));
                 }
                 Some(Outcome::OpenExternal(path)) => {
-                    let ctx = ui.ctx().clone();
-                    self.open_external(&path, &ctx);
+                    self.open_external(&path);
                 }
                 Some(Outcome::Close) => self.base_view = None,
                 None => {}
@@ -5048,6 +5917,18 @@ impl App {
                 }
                 let mut undoer = state.undoer();
                 let mut changed = false;
+                // 1行や1語ずつの移動は、畳んだ見出しの中を飛び越す（検索や `G` では、そこを開く）
+                let steps = keys.iter().all(|k| {
+                    matches!(k, vim::Key::Char(c) if "hjklwbeWBE{}".contains(*c) || c.is_ascii_digit())
+                        || matches!(k, vim::Key::CtrlD | vim::Key::CtrlU)
+                });
+                let vertical = keys.iter().any(|k| {
+                    matches!(
+                        k,
+                        vim::Key::Char('j' | 'k' | '{' | '}') | vim::Key::CtrlD | vim::Key::CtrlU
+                    )
+                });
+                let from = cursor;
                 for key in keys {
                     let before = (
                         CCursorRange::one(CCursor::new(editor::char_of_byte(&tab.text, cursor))),
@@ -5090,6 +5971,13 @@ impl App {
                         Some(cmd) => actions.push(Action::Vim(cmd)),
                         None => {}
                     }
+                }
+                if let Some(to) = tab
+                    .folds
+                    .skip(&tab.text, from, cursor, vertical)
+                    .filter(|_| steps)
+                {
+                    cursor = to;
                 }
                 state.set_undoer(undoer);
                 let to_char = |b: usize| CCursor::new(editor::char_of_byte(&tab.text, b));
@@ -5137,24 +6025,44 @@ impl App {
                     EditKey::Enter if !smart_lists => None,
                     EditKey::Tab(_) if !smart_lists => None,
                     EditKey::Type(_) if !auto_pair => None,
-                    EditKey::Enter => edit::on_enter(text, sel.clone()).map(Some),
-                    EditKey::Tab(outdent) => edit::on_tab(text, sel.clone(), *outdent).map(Some),
+                    EditKey::Enter => table::navigate(text, sel.clone(), table::Move::Down)
+                        .or_else(|| edit::on_enter(text, sel.clone()))
+                        .map(Some),
+                    EditKey::Tab(back) => {
+                        let to = if *back {
+                            table::Move::Prev
+                        } else {
+                            table::Move::Next
+                        };
+                        table::navigate(text, sel.clone(), to)
+                            .or_else(|| edit::on_tab(text, sel.clone(), *back))
+                            .map(Some)
+                    }
                     EditKey::Checkbox => Some(Some(edit::toggle_checkbox(text, sel.clone()))),
                     EditKey::Wrap(marker) => {
                         Some(Some(edit::toggle_wrap(text, sel.clone(), marker)))
                     }
                     EditKey::Type(ch) => edit::on_type(text, sel.clone(), *ch).map(Some),
-                    EditKey::Paste(pasted) => edit::paste_url(text, sel.clone(), pasted).map(Some),
+                    EditKey::Paste(pasted) => edit::paste_url(text, sel.clone(), pasted)
+                        .or_else(|| table::paste_tsv(text, sel.clone(), pasted))
+                        .map(Some),
                     EditKey::PasteImage(_) => Some(None),
                 })
             });
             match picked {
                 Some((_, Some(change))) => {
-                    // 変更前の状態をTextEditの「元に戻す」履歴に積んでおく（Ctrl+Zで戻せるように）
-                    let mut undoer = state.undoer();
-                    undoer.add_undo(&(range.unwrap_or_default(), tab.text.clone()));
-                    state.set_undoer(undoer);
-                    change.apply(&mut tab.text);
+                    // 表のセルの移動のように、カーソルだけが動くこともある
+                    let changed = tab.text[change.range.clone()] != change.insert;
+                    if changed {
+                        // 変更前の状態をTextEditの「元に戻す」履歴に積んでおく（Ctrl+Zで戻せるように）
+                        let mut undoer = state.undoer();
+                        undoer.add_undo(&(range.unwrap_or_default(), tab.text.clone()));
+                        state.set_undoer(undoer);
+                        change.apply(&mut tab.text);
+                        tab.dirty = true;
+                        tab.edited_at = Some(Instant::now());
+                        tab.version += 1;
+                    }
                     let a = CCursor::new(editor::char_of_byte(&tab.text, change.select.start));
                     let b = CCursor::new(editor::char_of_byte(&tab.text, change.select.end));
                     let new_range = if a == b {
@@ -5165,9 +6073,6 @@ impl App {
                     state.cursor.set_char_range(Some(new_range));
                     state.store(&ctx, id);
                     tab.cursor = change.select.end;
-                    tab.dirty = true;
-                    tab.edited_at = Some(Instant::now());
-                    tab.version += 1;
                 }
                 Some((EditKey::PasteImage(image), None)) => {
                     tab.cursor = sel.end;
@@ -5243,6 +6148,15 @@ impl App {
             scroll_to = Some(ccursor);
         }
 
+        // リンクや検索で移った先が畳まれていたら、開く
+        if !tab.folds.hidden().is_empty() {
+            let state = TextEdit::load_state(&ctx, id).unwrap_or_default();
+            if let Some(r) = state.cursor.char_range() {
+                let at = editor::byte_of_char(&tab.text, r.primary.index.0);
+                tab.folds.reveal(&tab.text, at);
+            }
+        }
+
         // Live Preview: カーソル（選択範囲）が触れている要素だけ記法を見せる。
         // 組版はTextEditが入力を処理する前の状態で決めるので、カーソルが動いた直後は1フレーム遅れる
         // （下で再描画を要求して追従させる）。
@@ -5277,15 +6191,10 @@ impl App {
             )
         };
         let note_embed = |target: &str| -> Option<f32> {
-            let (note, heading) = hover::split_target(target);
-            let path = vault.resolve(note, &note_path)?;
-            // 自分自身の埋め込みは無限に入れ子になるので描かない
-            (path != note_path).then(|| {
-                embed_heights
-                    .get(&embed_key(path, heading))
-                    .copied()
-                    .unwrap_or(EMBED_ESTIMATE)
-            })
+            let heading = hover::split_target(target).1;
+            let path = hover::embed_path(vault, target, &note_path)?;
+            let height = embed_heights.get(&embed_key(&path, heading)).copied();
+            Some(height.unwrap_or(EMBED_ESTIMATE))
         };
         let load_image = |target: &str| -> Option<(egui::TextureId, egui::Vec2)> {
             let rel = vault
@@ -5317,7 +6226,8 @@ impl App {
             use std::hash::{Hash, Hasher};
             let mut h = std::collections::hash_map::DefaultHasher::new();
             // テーマの色が変わったら組版をやり直す
-            (marks, current_mark, theme.generation).hash(&mut h);
+            let folds = tab.folds.version;
+            (marks, current_mark, theme.generation, folds).hash(&mut h);
             h.finish()
         };
         let key: LayoutKey = (size, cfg.dark, live, cursor, max_width as u32, marks_key);
@@ -5334,12 +6244,18 @@ impl App {
             layout.key = Some(key);
             layout.blocks.invalidate();
         }
-        let Tab { text, layouts, .. } = tab;
+        let Tab {
+            text,
+            layouts,
+            folds,
+            ..
+        } = tab;
         let blocks = &mut layouts.entry(pane).or_default().blocks;
         let mut layouter = |ui: &egui::Ui, buf: &dyn egui::TextBuffer, wrap_width: f32| {
             let _t = crate::profile::span("editor.layouter");
             if blocks.needs(buf.as_str()) {
                 let _t = crate::profile::span("editor.decorate");
+                folds.sync(buf.as_str());
                 let math_size = |tex: &str, display: bool| {
                     let b = math_view::layout(
                         &ctx,
@@ -5364,6 +6280,7 @@ impl App {
                     callout_open: &callout_open,
                     query: &query_height,
                     hide_frontmatter: live && cfg.features.properties,
+                    hidden: folds.hidden(),
                     marks,
                     current_mark,
                 };
@@ -5490,7 +6407,12 @@ impl App {
         let mut behind = Vec::new();
         let mut toggle = None;
         let mut fold_toggle = None;
+        let mut heading_toggle = None;
         let mut relayout = false;
+        // 整形して見せている表は、元の文字と場所が合わない。押したセルを覚えておき、
+        // 離したときにそのセルへカーソルを置く
+        let pressed = ctx.input(|i| i.pointer.any_pressed().then(|| i.pointer.interact_pos()));
+        let mut pressed_cell = None;
         let _deco_t = crate::profile::span("editor.paint_decos");
         let decos = tab.layouts.get(&pane).map_or(&[][..], |l| l.blocks.decos());
         for deco in decos {
@@ -5509,6 +6431,35 @@ impl App {
                         egui::pos2(right + 10.0, b.bottom() + 3.0),
                     );
                     behind.push(egui::Shape::rect_filled(rect, 0.0, colors.code_bg));
+                }
+                editor::DecoKind::Heading => {
+                    let near = egui::Rect::from_min_max(
+                        egui::pos2(left - 22.0, a.top()),
+                        egui::pos2(right, b.bottom()),
+                    );
+                    let near = ui.rect_contains_pointer(near.intersect(clip));
+                    if !near && tab.folds.hidden().is_empty() {
+                        continue;
+                    }
+                    let line = editor::byte_of_char(&tab.text, deco.chars.start);
+                    let closed = tab.folds.is_closed(line);
+                    if closed {
+                        painter.text(
+                            egui::pos2(b.right() + 6.0, b.center().y),
+                            Align2::LEFT_CENTER,
+                            "…",
+                            egui::FontId::new(size, egui::FontFamily::Proportional),
+                            colors.dim,
+                        );
+                    }
+                    // 開いている見出しの三角は、その行を指しているときだけ見せる
+                    if closed || (near && fold::foldable(&tab.text, line)) {
+                        let c = egui::pos2(left - 12.0, a.center().y);
+                        let hit = id.with(("fold-heading", line));
+                        if fold_arrow(ui, &painter, hit, c, size, !closed, colors.dim) {
+                            heading_toggle = Some(line);
+                        }
+                    }
                 }
                 editor::DecoKind::Bullet => {
                     painter.circle_filled(span.center(), size * 0.17, colors.dim);
@@ -5654,6 +6605,15 @@ impl App {
                             );
                         }
                         painter.hline(left..=table_right, bottom, line);
+                        if let Some(p) = pressed.flatten().filter(|p| {
+                            clip.contains(*p)
+                                && (top..bottom).contains(&p.y)
+                                && (left..table_right).contains(&p.x)
+                        }) {
+                            let col = xs.partition_point(|x| *x <= p.x).saturating_sub(1);
+                            let line = editor::byte_of_char(&tab.text, table_row.chars.start);
+                            pressed_cell = Some(table::cell(&tab.text, line, col));
+                        }
                     }
                     for x in &xs {
                         painter.vline(*x, a.top()..=b.bottom(), line);
@@ -5689,42 +6649,17 @@ impl App {
                     // 折りたためるコールアウトは、右端の三角で開閉する（カーソルは動かさない）
                     if let Some((line, open)) = fold {
                         let c = egui::pos2(right - 6.0, a.center().y);
-                        let r = size * 0.32;
-                        let points = if *open {
-                            vec![
-                                c + egui::vec2(-r, -r * 0.5),
-                                c + egui::vec2(r, -r * 0.5),
-                                c + egui::vec2(0.0, r * 0.6),
-                            ]
-                        } else {
-                            vec![
-                                c + egui::vec2(-r * 0.5, -r),
-                                c + egui::vec2(-r * 0.5, r),
-                                c + egui::vec2(r * 0.6, 0.0),
-                            ]
-                        };
-                        painter.add(egui::Shape::convex_polygon(
-                            points,
+                        let hit = fold_arrow(
+                            ui,
+                            &painter,
+                            id.with(("fold", *line)),
+                            c,
+                            size,
+                            *open,
                             *color,
-                            egui::Stroke::NONE,
-                        ));
-                        let hit_rect =
-                            egui::Rect::from_center_size(c, egui::vec2(size * 1.4, size * 1.4));
-                        if clip.contains_rect(hit_rect) {
-                            let hit = ui.interact(
-                                hit_rect,
-                                id.with(("fold", *line)),
-                                egui::Sense::click(),
-                            );
-                            if hit.hovered() {
-                                ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
-                            }
-                            if hit
-                                .on_hover_text(if *open { "折りたたむ" } else { "開く" })
-                                .clicked()
-                            {
-                                fold_toggle = Some((*line, !*open));
-                            }
+                        );
+                        if hit {
+                            fold_toggle = Some((*line, !*open));
                         }
                     }
                 }
@@ -5812,8 +6747,8 @@ impl App {
                     }
                 }
                 editor::DecoKind::NoteEmbed(target) => {
-                    let (note, heading) = hover::split_target(target);
-                    let Some(path) = vault.resolve(note, &tab.path).map(str::to_string) else {
+                    let heading = hover::split_target(target).1;
+                    let Some(path) = hover::embed_path(vault, target, &tab.path) else {
                         continue;
                     };
                     let key = embed_key(&path, heading);
@@ -5941,6 +6876,17 @@ impl App {
             }
         }
         painter.set(background, egui::Shape::Vec(behind));
+        if let Some(line) = heading_toggle {
+            tab.folds.apply(&tab.text, line, fold::Op::Toggle);
+            // 隠れる所にあったカーソルは、見出しの行の終わりへ
+            let cursor = tab.cursor.min(tab.text.len());
+            if tab.folds.skip(&tab.text, cursor, cursor, false).is_some() {
+                let end = tab.text[line..].lines().next().map_or(0, str::len);
+                tab.place_cursor = Some(line + end);
+                tab.cursor = line + end;
+            }
+            ctx.request_repaint();
+        }
         if let Some((line, open)) = fold_toggle {
             callout_folds.insert((tab.path.clone(), line), open);
             relayout = true;
@@ -6107,7 +7053,30 @@ impl App {
         }
         let cursor_char = output.cursor_range.map(|r| r.primary.index.0);
         if let Some(c) = cursor_char {
+            let from = tab.cursor;
             tab.cursor = editor::byte_of_char(&tab.text, c);
+            // 矢印で畳んだ見出しの中に入ったら、飛び越す。書き込みで入ったら、開く
+            // （次の描画の前に、上の「開く」が効く）
+            let pressed = |keys: &[Key]| ctx.input(|i| keys.iter().any(|&k| i.key_pressed(k)));
+            let vertical = pressed(&[Key::ArrowDown, Key::ArrowUp, Key::PageDown, Key::PageUp]);
+            let step = vertical || pressed(&[Key::ArrowLeft, Key::ArrowRight]);
+            if let Some(to) = tab.folds.skip(&tab.text, from, tab.cursor, vertical) {
+                if step {
+                    let mut state = TextEdit::load_state(&ctx, id).unwrap_or_default();
+                    let primary = CCursor::new(editor::char_of_byte(&tab.text, to));
+                    let range = state.cursor.char_range().unwrap_or_default();
+                    let range =
+                        if range.primary == range.secondary || !ctx.input(|i| i.modifiers.shift) {
+                            CCursorRange::one(primary)
+                        } else {
+                            CCursorRange { primary, ..range }
+                        };
+                    state.cursor.set_char_range(Some(range));
+                    state.store(&ctx, id);
+                    tab.cursor = to;
+                }
+                ctx.request_repaint();
+            }
         }
         // 埋め込みの中のリンクのクリックを横取りしてノートを開く
         ctx.output_mut(|out| {
@@ -6157,7 +7126,7 @@ impl App {
         }
         // Ctrl+クリックでリンクを辿る
         if response.clicked() && ctx.input(|i| i.modifiers.command) {
-            if let Some(target) = editor::link_at(&tab.text, tab.cursor.min(tab.text.len())) {
+            if let Some(target) = editor::follow_at(&tab.text, tab.cursor.min(tab.text.len())) {
                 actions.push(Action::FollowLink {
                     target,
                     from: tab.path.clone(),
@@ -6165,13 +7134,84 @@ impl App {
             }
         }
 
+        if pressed.is_some() {
+            ctx.data_mut(|d| d.insert_temp(id.with("pressed-cell"), pressed_cell));
+        }
+        let cell = ctx
+            .data(|d| d.get_temp::<Option<usize>>(id.with("pressed-cell")))
+            .flatten()
+            .filter(|&c| c <= tab.text.len() && tab.text.is_char_boundary(c));
+        if let Some(cell) = cell.filter(|_| {
+            response.clicked()
+                && !response.double_clicked()
+                && !response.triple_clicked()
+                && ctx.input(|i| i.modifiers.is_none())
+        }) {
+            tab.place_cursor = Some(cell);
+            tab.cursor = cell;
+            ctx.request_repaint();
+        }
+
+        // ---- 右クリックのメニュー ----
+        if response.secondary_clicked() {
+            // 選択範囲の外なら、押した所にカーソルを移す（表の行と列は、カーソルの位置で決まる）
+            if let Some(pointer) = response.interact_pointer_pos() {
+                let at = output.galley.cursor_from_pos(pointer - output.galley_pos);
+                let (a, b) = span(output.cursor_range).unwrap_or_default();
+                if a == b || !(a..=b).contains(&at.index.0) {
+                    let byte = cell.unwrap_or_else(|| editor::byte_of_char(&tab.text, at.index.0));
+                    tab.place_cursor = Some(byte);
+                    tab.cursor = byte;
+                    ctx.request_repaint();
+                }
+                tab.focus = true;
+            }
+        }
+        response.context_menu(|ui| {
+            let at = tab.cursor.min(tab.text.len());
+            let selected = span(output.cursor_range).is_some_and(|(a, b)| a != b);
+            if let Some(action) = editor_menu(ui, &tab.text, at, selected, read_only) {
+                tab.focus = true;
+                actions.extend(action);
+            }
+        });
+
         // ---- `[[` 補完 ----
         let cursor = tab.cursor.min(tab.text.len());
         if accept {
             if let Some(c) = completion.take() {
                 if let Some(item) = c.items.get(c.selected) {
-                    let start = c.start.min(cursor);
-                    let insert = &item.insert;
+                    let mut start = c.start.min(cursor);
+                    let mut cursor = cursor;
+                    let mut insert = item.insert.clone();
+                    if let Some((path, line, label)) = &item.mark {
+                        let same = *path == tab.path;
+                        let text = if same {
+                            tab.text.as_str()
+                        } else {
+                            vault.note(path).map_or("", |n| n.text.as_str())
+                        };
+                        if let Some(b) = find_block(text, *line, label) {
+                            let new = b.new_id(text);
+                            insert.push_str(&new);
+                            if same {
+                                // 同じノートなら、リンクと一緒に書く（元に戻すのも一度で済む）
+                                let (at, mark) = b.add_id(text, &new);
+                                tab.text.insert_str(at, &mark);
+                                if at <= start {
+                                    start += mark.len();
+                                    cursor += mark.len();
+                                }
+                            } else {
+                                actions.push(Action::MarkBlock {
+                                    path: path.clone(),
+                                    line: *line,
+                                    text: label.clone(),
+                                    id: new,
+                                });
+                            }
+                        }
+                    }
                     // リンクの補完は `]]` で閉じる。プラグインの補完は `trigger` と入力した語を置き換える
                     let close = if c.plugin.is_some() || tab.text[cursor..].starts_with("]]") {
                         ""
@@ -6268,31 +7308,43 @@ impl App {
             let items = match query.split_once('#') {
                 // `[[ノート#見出し` → そのノートの見出しを候補にする（`[[#見出し` は同じノート）
                 Some((note, heading)) => {
-                    let text = if note.trim().is_empty() {
+                    let target = if note.trim().is_empty() {
+                        Some(tab.path.as_str())
+                    } else {
+                        vault.resolve(note, &tab.path)
+                    };
+                    let same = target == Some(tab.path.as_str());
+                    let text = if same {
                         Some(tab.text.as_str())
                     } else {
-                        vault
-                            .resolve(note, &tab.path)
-                            .and_then(|p| vault.note(p))
-                            .map(|n| n.text.as_str())
+                        target.and_then(|p| vault.note(p)).map(|n| n.text.as_str())
                     };
                     let want = heading.trim().to_lowercase();
-                    text.map(|t| parse::parse(t).headings)
-                        .unwrap_or_default()
-                        .into_iter()
-                        .filter(|h| h.text.to_lowercase().contains(&want))
-                        .take(20)
-                        .map(|h| {
-                            let shown =
-                                format!("{}{}", "  ".repeat(usize::from(h.level) - 1), h.text);
-                            let insert = format!("{note}#{}", h.text);
-                            CompletionItem {
-                                label: insert.clone(),
-                                insert,
-                                detail: shown,
-                            }
-                        })
-                        .collect()
+                    if let (Some(want), Some(text), Some(path)) =
+                        (want.strip_prefix('^'), text, target)
+                    {
+                        // `[[ノート#^` → ブロック。いま書いている行は出さない
+                        let here = same.then(|| tab.text[..cursor].matches('\n').count());
+                        block_items(text, path, note, want, here)
+                    } else {
+                        text.map(|t| parse::parse(t).headings)
+                            .unwrap_or_default()
+                            .into_iter()
+                            .filter(|h| h.text.to_lowercase().contains(&want))
+                            .take(20)
+                            .map(|h| {
+                                let shown =
+                                    format!("{}{}", "  ".repeat(usize::from(h.level) - 1), h.text);
+                                let insert = format!("{note}#{}", h.text);
+                                CompletionItem {
+                                    label: insert.clone(),
+                                    insert,
+                                    detail: shown,
+                                    mark: None,
+                                }
+                            })
+                            .collect()
+                    }
                 }
                 None => search::fuzzy(vault, query, 8)
                     .into_iter()
@@ -6307,6 +7359,7 @@ impl App {
                             label: insert.clone(),
                             insert,
                             detail: path.clone(),
+                            mark: None,
                         }
                     })
                     .collect(),
@@ -7115,10 +8168,39 @@ impl App {
                         "元: {path}  ・このノートへのリンクは自動で書き換えます"
                     ));
                 }
-                Dialog::Delete { path } => {
+                Dialog::RenameTag { old, new } => {
+                    input(ui, "タグを改名", "新しい名前（`#` は要りません）", new);
+                    ui.weak(format!(
+                        "元: #{old}  ・vault 全体の本文とプロパティのタグを、子タグも含めて書き換えます"
+                    ));
+                }
+                Dialog::CreateDaily { date, path } => {
+                    ui.heading("デイリーノートを作る");
+                    ui.add_space(6.0);
+                    let day = date.format("%Y年%-m月%-d日");
+                    ui.label(format!("{day} のデイリーノートはまだありません。作りますか？"));
+                    ui.weak(path.as_str());
+                }
+                Dialog::RenameHeading { old, new, .. } => {
+                    input(ui, "見出しを改名", "新しい見出し", new);
+                    ui.weak(format!(
+                        "元: {old}  ・この見出しへのリンクは自動で書き換えます"
+                    ));
+                }
+                Dialog::Delete { paths } => {
                     ui.heading("ゴミ箱へ移動");
                     ui.add_space(6.0);
-                    ui.label(format!("「{path}」をゴミ箱へ移動しますか？"));
+                    if let [path] = paths.as_slice() {
+                        ui.label(format!("「{path}」をゴミ箱へ移動しますか？"));
+                    } else {
+                        ui.label(format!("{}件をゴミ箱へ移動しますか？", paths.len()));
+                        path_list(ui, paths);
+                    }
+                }
+                Dialog::MoveTo { paths, dir } => {
+                    let title = format!("{}件を移動", paths.len());
+                    input(ui, &title, "移動先のフォルダ（空ならいちばん上。無ければ作ります）", dir);
+                    path_list(ui, paths);
                 }
                 Dialog::Extract {
                     heading, name, range, ..
@@ -7143,6 +8225,25 @@ impl App {
                 Dialog::SaveLayout { name } => {
                     input(ui, "ワークスペースを保存", "名前（同じ名前なら上書き）", name);
                     ui.weak("開いているタブと、左右の分割の配置を保存します");
+                }
+                Dialog::InsertTable { rows, columns } => {
+                    ui.heading("表を挿入");
+                    ui.add_space(4.0);
+                    egui::Grid::new("table-size").show(ui, |ui| {
+                        ui.label("列");
+                        ui.add(egui::DragValue::new(columns).range(1..=30));
+                        ui.end_row();
+                        ui.label("行（見出しを除く）");
+                        ui.add(egui::DragValue::new(rows).range(0..=200));
+                        ui.end_row();
+                    });
+                    ui.weak("表の中では、Tab で次のセル、Enter で下のセルへ移ります");
+                }
+                Dialog::SaveSearch { name, query } => {
+                    input(ui, "検索を残す", "名前（同じ名前なら上書き）", name);
+                    ui.add_space(4.0);
+                    ui.weak("条件");
+                    ui.add(TextEdit::singleline(query).desired_width(f32::INFINITY));
                 }
                 Dialog::ToUtf8 {
                     path,
@@ -7230,7 +8331,18 @@ impl App {
             Some(Dialog::Rename { path, new }) if !new.trim().is_empty() => {
                 self.rename(&path, &new)
             }
-            Some(Dialog::Delete { path }) => self.delete(&path),
+            Some(Dialog::RenameTag { old, new }) if new.trim() != old => {
+                self.rename_tag(&old, &new)
+            }
+            Some(Dialog::CreateDaily { date, .. }) => self.open_daily(date),
+            Some(Dialog::RenameHeading {
+                path,
+                line,
+                old,
+                new,
+            }) if !new.trim().is_empty() => self.rename_heading(&path, line, &old, &new),
+            Some(Dialog::Delete { paths }) => self.delete(&paths),
+            Some(Dialog::MoveTo { paths, dir }) => self.move_files(&paths, &dir),
             Some(Dialog::Extract {
                 path,
                 range,
@@ -7262,6 +8374,19 @@ impl App {
                     }
                     Err(e) => self.toast(format!("変換できません: {e:#}")),
                 }
+            }
+            Some(Dialog::InsertTable { rows, columns }) => {
+                if let Some(tab) = self.current() {
+                    let at = tab.cursor.min(tab.text.len());
+                    let edit = table::insert(&tab.text, at..at, rows, columns);
+                    self.apply_edit(ctx, &edit);
+                }
+            }
+            Some(Dialog::SaveSearch { name, query })
+                if !name.trim().is_empty() && !query.trim().is_empty() =>
+            {
+                self.workspace.save_search(name.trim(), query.trim());
+                self.save_workspace();
             }
             Some(Dialog::SaveLayout { name }) if !name.trim().is_empty() => {
                 let name = name.trim().to_string();
@@ -7441,6 +8566,29 @@ struct TabDrag(String, usize);
 const READ_ONLY: &str = "UTF-8 ではないノートは編集できません。先に UTF-8 に変換してください";
 
 /// まとめての書き換えで飛ばしたノートの知らせ
+/// ファイルを埋め込む書き方（ノートは埋め込まず、リンクにする）。
+/// ファイル名だけで一意に辿れるなら、Obsidianと同じく名前だけで書く
+fn embed_link(vault: &Vault, rel: &str, note: &str) -> String {
+    if is_note_path(rel) {
+        let shown = rel.trim_end_matches(".md");
+        let name = file_name(shown);
+        let short = vault.resolve(name, note) == Some(rel);
+        return format!("[[{}]]", if short { name } else { shown });
+    }
+    let short = vault.resolve_file(file_name(rel), note) == Some(rel);
+    format!("![[{}]]", if short { file_name(rel) } else { rel })
+}
+
+/// まとめて扱うものの一覧（長ければ途中まで）
+fn path_list(ui: &mut egui::Ui, paths: &[String]) {
+    for path in paths.iter().take(8) {
+        ui.weak(path);
+    }
+    if paths.len() > 8 {
+        ui.weak(format!("ほか{}件", paths.len() - 8));
+    }
+}
+
 fn skipped_message(skipped: &[(String, String)]) -> Option<String> {
     let (path, why) = skipped.first()?;
     Some(format!(
@@ -7679,87 +8827,138 @@ fn take_edit_event<T>(
     None
 }
 
-fn response_focus(output: &egui::text_edit::TextEditOutput) -> bool {
-    output.response.response.has_focus()
+/// 折りたたみの三角。押されたら true
+fn fold_arrow(
+    ui: &egui::Ui,
+    painter: &egui::Painter,
+    id: egui::Id,
+    c: egui::Pos2,
+    size: f32,
+    open: bool,
+    color: egui::Color32,
+) -> bool {
+    let r = size * 0.32;
+    let v = |x: f32, y: f32| c + egui::vec2(x * r, y * r);
+    let points = if open {
+        vec![v(-1.0, -0.5), v(1.0, -0.5), v(0.0, 0.6)]
+    } else {
+        vec![v(-0.5, -1.0), v(-0.5, 1.0), v(0.6, 0.0)]
+    };
+    painter.add(egui::Shape::convex_polygon(
+        points,
+        color,
+        egui::Stroke::NONE,
+    ));
+    let rect = egui::Rect::from_center_size(c, egui::Vec2::splat(size * 1.4));
+    if !painter.clip_rect().contains_rect(rect) {
+        return false;
+    }
+    let hit = ui.interact(rect, id, egui::Sense::click());
+    if hit.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    hit.on_hover_text(if open { "折りたたむ" } else { "開く" })
+        .clicked()
 }
 
-fn tree_ui(
+/// 本文の右クリックのメニュー。何か選んだら Some（アプリの動作が要らないものは中身が None）
+fn editor_menu(
     ui: &mut egui::Ui,
-    tree: &[TreeDir],
-    idx: usize,
-    active: Option<&str>,
-    actions: &mut Vec<Action>,
-    vault: &Vault,
-    cache: &mut CommonMarkCache,
-) {
-    for &d in &tree[idx].dirs {
-        let dir = &tree[d];
-        let header = egui::CollapsingHeader::new(&dir.name)
-            .id_salt(("dir", &dir.path))
-            .show(ui, |ui| tree_ui(ui, tree, d, active, actions, vault, cache));
-        header.header_response.context_menu(|ui| {
-            let path = dir.path.clone();
-            if ui.button("ここに新規ノート").clicked() {
-                actions.push(Action::Dialog(Dialog::NewNote {
-                    dir: path.clone(),
-                    name: String::new(),
-                    template: None,
-                }));
-            }
-            if ui.button("ここに新規フォルダ").clicked() {
-                actions.push(Action::Dialog(Dialog::NewFolder {
-                    dir: path.clone(),
-                    name: String::new(),
-                }));
-            }
-            if ui.button("改名/移動…").clicked() {
-                actions.push(Action::Dialog(Dialog::Rename {
-                    new: path.clone(),
-                    path: path.clone(),
-                }));
-            }
-            if ui.button("ゴミ箱へ移動").clicked() {
-                actions.push(Action::Dialog(Dialog::Delete { path }));
-            }
-        });
+    text: &str,
+    at: usize,
+    selected: bool,
+    read_only: bool,
+) -> Option<Option<Action>> {
+    let mut picked = None;
+    if editor::follow_at(text, at).is_some() {
+        if ui.button("リンクを開く").clicked() {
+            picked = Some(Some(Action::Run(Command::FollowLink)));
+        }
+        ui.separator();
     }
-    for (name, path, note) in &tree[idx].files {
-        let text = if *note {
-            RichText::new(name)
-        } else {
-            RichText::new(name).weak()
+    for (name, command, enabled) in [
+        (
+            "切り取り",
+            egui::ViewportCommand::RequestCut,
+            selected && !read_only,
+        ),
+        ("コピー", egui::ViewportCommand::RequestCopy, selected),
+        ("貼り付け", egui::ViewportCommand::RequestPaste, !read_only),
+    ] {
+        if ui.add_enabled(enabled, egui::Button::new(name)).clicked() {
+            ui.ctx().send_viewport_cmd(command);
+            picked = Some(None);
+        }
+    }
+    if read_only {
+        return picked;
+    }
+    ui.separator();
+    let line = text[..at].rfind('\n').map_or(0, |i| i + 1);
+    // 全体を読むのは、見出しらしい行のときだけ
+    let heading = text[line..]
+        .trim_start_matches([' ', '\t'])
+        .starts_with('#')
+        && {
+            let n = text[..line].matches('\n').count();
+            parse::parse(text).headings.iter().any(|h| h.line == n)
         };
-        let mut row = ui.selectable_label(active == Some(path.as_str()), text);
-        // ファイル一覧では、Ctrlを押しているときだけプレビューを出す（一覧を眺めるときに邪魔にならないように）
-        if *note && ui.input(|i| i.modifiers.command) {
-            row = row.on_hover_preview(|ui| hover::note_preview(ui, vault, cache, path, None));
+    if heading && ui.button("見出しを改名…").clicked() {
+        picked = Some(Some(Action::Run(Command::RenameHeading)));
+    }
+    if !table::contains(text, at) {
+        if ui.button("表を挿入…").clicked() {
+            picked = Some(Some(Action::Run(Command::InsertTable)));
         }
-        if row.clicked() {
-            actions.push(if *note {
-                Action::Open(path.clone(), None)
-            } else {
-                Action::OpenExternal(path.clone())
-            });
-        }
-        row.context_menu(|ui| {
-            if *note && preview::bookmarks_on() && ui.button("ブックマークに追加 / 解除").clicked()
-            {
-                actions.push(Action::ToggleBookmark(path.clone()));
-            }
-            if *note && preview::file_recovery_on() && ui.button("履歴…").clicked() {
-                actions.push(Action::History(path.clone()));
-            }
-            if ui.button("改名/移動…").clicked() {
-                actions.push(Action::Dialog(Dialog::Rename {
-                    path: path.clone(),
-                    new: path.clone(),
-                }));
-            }
-            if ui.button("ゴミ箱へ移動").clicked() {
-                actions.push(Action::Dialog(Dialog::Delete { path: path.clone() }));
+        return picked;
+    }
+    let groups: [(&str, &[(&str, Op)]); 3] = [
+        (
+            "行",
+            &[
+                ("上に追加", Op::RowAbove),
+                ("下に追加", Op::RowBelow),
+                ("上へ移動", Op::RowUp),
+                ("下へ移動", Op::RowDown),
+                ("削除", Op::RowDelete),
+            ],
+        ),
+        (
+            "列",
+            &[
+                ("左に追加", Op::ColumnBefore),
+                ("右に追加", Op::ColumnAfter),
+                ("左へ移動", Op::ColumnLeft),
+                ("右へ移動", Op::ColumnRight),
+                ("削除", Op::ColumnDelete),
+            ],
+        ),
+        (
+            "列の寄せ",
+            &[
+                ("左", Op::AlignLeft),
+                ("中央", Op::AlignCenter),
+                ("右", Op::AlignRight),
+            ],
+        ),
+    ];
+    for (title, ops) in groups {
+        ui.menu_button(title, |ui| {
+            for &(name, op) in ops {
+                if ui.button(name).clicked() {
+                    picked = Some(Some(Action::Run(Command::Table(op))));
+                }
             }
         });
     }
+    if ui.button("桁をそろえる").clicked() {
+        picked = Some(Some(Action::Run(Command::Table(Op::Format))));
+    }
+    picked
+}
+
+fn response_focus(output: &egui::text_edit::TextEditOutput) -> bool {
+    output.response.response.has_focus()
 }
 
 impl eframe::App for App {
@@ -7823,6 +9022,7 @@ impl App {
             }
         });
         let mut actions = Vec::new();
+        self.receive_drop(&ctx);
         if self.palette.is_none() {
             self.shortcuts(&ctx, &mut actions);
             // マウスの「戻る/進む」ボタン
@@ -7890,9 +9090,12 @@ impl App {
             self.central(ui, &mut actions)
         });
 
+        self.os_drop(&ctx, &mut actions);
+
         self.palette_ui(&ctx, &mut actions);
         self.dialog_ui(&ctx);
         self.history_ui(&ctx);
+        self.unused_ui(&ctx);
         self.external_ui(&ctx);
         self.settings_ui(&ctx);
         self.file_dialog.update(&ctx);
@@ -7904,9 +9107,85 @@ impl App {
         for action in actions {
             self.apply(action, &ctx);
         }
+        // 画面の部品が出したリンク（プレビューの Web のリンクなど）を開く
+        let mut urls = Vec::new();
+        ctx.output_mut(|out| {
+            out.commands.retain(|cmd| {
+                let egui::OutputCommand::OpenUrl(open) = cmd else {
+                    return true;
+                };
+                urls.push(open.url.clone());
+                false
+            });
+        });
+        for url in urls {
+            self.open_url(&url);
+        }
         self.persist_session();
         if !self.deferred_events.is_empty() {
             ctx.request_repaint();
+        }
+    }
+
+    /// OS から落とされたファイルを受け取る。ドラッグしている間はポインタの場所が届かない（winit）ので、
+    /// 離した後にポインタの場所が分かるか、少し待つまで、どこに落ちたかを決めない
+    fn receive_drop(&mut self, ctx: &egui::Context) {
+        const WAIT: Duration = Duration::from_millis(500);
+        let (dropped, moved) = ctx.input(|i| {
+            let files = &i.raw.dropped_files;
+            let paths: Vec<PathBuf> = files.iter().map(|f| f.path().to_path_buf()).collect();
+            let moved = |e: &egui::Event| matches!(e, egui::Event::PointerMoved(_));
+            (paths, i.events.iter().any(moved))
+        });
+        // 確認の窓を開いている間は受け取らない
+        if !dropped.is_empty() && self.vault.is_some() && self.dialog.is_none() {
+            let (paths, _) = self
+                .dropped
+                .get_or_insert_with(|| (Vec::new(), Instant::now()));
+            paths.extend(dropped);
+        }
+        if let Some((paths, _)) = self
+            .dropped
+            .take_if(|(_, at)| moved || at.elapsed() >= WAIT)
+        {
+            self.landing = paths;
+        } else if self.dropped.is_some() {
+            ctx.request_repaint_after(WAIT);
+        }
+    }
+
+    /// 一覧の上でなければ、落とされたファイルを開いているノートに添付する。ドラッグ中は案内を出す
+    fn os_drop(&mut self, ctx: &egui::Context, actions: &mut Vec<Action>) {
+        let landing = std::mem::take(&mut self.landing);
+        let imported = actions.iter().any(|a| matches!(a, Action::Import(..)));
+        if !landing.is_empty() && !imported {
+            actions.push(Action::Attach(landing));
+        }
+        let hovering = ctx.input(|i| !i.raw.hovered_files.is_empty());
+        if hovering && self.vault.is_some() && self.dialog.is_none() {
+            let text = match self.current() {
+                Some(tab) => format!(
+                    "離すと「{}」に添付します（左の一覧の上なら、そのフォルダに写します）",
+                    tab.title()
+                ),
+                None => "離すと vault に写します".to_string(),
+            };
+            let rect = ctx.content_rect();
+            let painter = ctx.layer_painter(egui::LayerId::new(
+                egui::Order::Tooltip,
+                egui::Id::unique("os-drop"),
+            ));
+            let style = ctx.global_style();
+            let font = egui::TextStyle::Heading.resolve(&style);
+            let color = style.visuals.strong_text_color();
+            let galley = painter.layout_no_wrap(text, font, color);
+            let back = egui::Rect::from_center_size(
+                egui::pos2(rect.center().x, rect.bottom() - 60.0),
+                galley.size() + egui::vec2(28.0, 18.0),
+            );
+            painter.rect_filled(back, 6.0, style.visuals.window_fill);
+            let at = back.center() - galley.size() * 0.5;
+            painter.galley(at, galley, color);
         }
     }
 
@@ -7944,3 +9223,7 @@ mod composer_tests {
         assert_eq!(t.chars().count(), 22);
     }
 }
+
+#[cfg(test)]
+#[path = "app_tests.rs"]
+mod ui_tests;

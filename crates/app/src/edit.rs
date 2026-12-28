@@ -5,19 +5,7 @@
 
 use std::ops::Range;
 
-/// 本文の `range` を `insert` で置き換え、置き換え後の本文で `select` を選択状態にする。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Edit {
-    pub range: Range<usize>,
-    pub insert: String,
-    pub select: Range<usize>,
-}
-
-impl Edit {
-    pub fn apply(&self, text: &mut String) {
-        text.replace_range(self.range.clone(), &self.insert);
-    }
-}
+pub use robsidian_core::table::Edit;
 
 fn line_start(text: &str, pos: usize) -> usize {
     text[..pos].rfind('\n').map_or(0, |i| i + 1)

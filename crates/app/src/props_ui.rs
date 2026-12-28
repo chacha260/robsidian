@@ -5,7 +5,7 @@
 //! 指定が無ければ値から推測する。行の先頭の型の印をクリックすると型を変えられる。
 
 use crate::editor::Colors;
-use chrono::{Datelike, Duration, Local, NaiveDate};
+use chrono::{Datelike, Local, NaiveDate};
 use eframe::egui::{self, RichText, TextEdit};
 use robsidian_core::props::{self, PropType, Value};
 use robsidian_core::Vault;
@@ -70,77 +70,18 @@ enum DateEdit {
     Clear,
 }
 
-/// 月のカレンダー。日をクリックしたら返す
+/// 日付を選ぶカレンダー
 fn calendar(
     ui: &mut egui::Ui,
     month: &mut NaiveDate,
     selected: Option<NaiveDate>,
     colors: &Colors,
 ) -> Option<DateEdit> {
-    let mut out = None;
-    ui.horizontal(|ui| {
-        if ui.small_button("<").on_hover_text("前の月").clicked() {
-            *month = month
-                .checked_sub_months(chrono::Months::new(1))
-                .unwrap_or(*month);
-        }
-        ui.label(RichText::new(format!("{}年{}月", month.year(), month.month())).strong());
-        if ui.small_button(">").on_hover_text("次の月").clicked() {
-            *month = month
-                .checked_add_months(chrono::Months::new(1))
-                .unwrap_or(*month);
-        }
-    });
-    let today = Local::now().date_naive();
-    egui::Grid::new("calendar")
-        .spacing([2.0, 2.0])
-        .min_col_width(26.0)
-        .show(ui, |ui| {
-            for (i, w) in ["日", "月", "火", "水", "木", "金", "土"]
-                .iter()
-                .enumerate()
-            {
-                let c = match i {
-                    0 => egui::Color32::from_rgb(0xe0, 0x60, 0x60),
-                    6 => egui::Color32::from_rgb(0x60, 0x90, 0xe0),
-                    _ => colors.dim,
-                };
-                ui.label(RichText::new(*w).small().color(c));
-            }
-            ui.end_row();
-            // その月の1日の曜日まで空ける
-            let lead = month.weekday().num_days_from_sunday() as usize;
-            for _ in 0..lead {
-                ui.label("");
-            }
-            let mut day = *month;
-            let mut col = lead;
-            while day.month() == month.month() {
-                let text = RichText::new(day.day().to_string());
-                let text = if day == today {
-                    text.strong().underline()
-                } else {
-                    text
-                };
-                if ui
-                    .add_sized(
-                        [26.0, 22.0],
-                        egui::Button::selectable(selected == Some(day), text),
-                    )
-                    .clicked()
-                {
-                    out = Some(DateEdit::Set(day));
-                }
-                col += 1;
-                if col.is_multiple_of(7) {
-                    ui.end_row();
-                }
-                day += Duration::days(1);
-            }
-        });
+    let day = crate::sidebar::calendar(ui, month, selected, colors, |_| Default::default());
+    let mut out = day.map(DateEdit::Set);
     ui.horizontal(|ui| {
         if ui.small_button("今日").clicked() {
-            out = Some(DateEdit::Set(today));
+            out = Some(DateEdit::Set(Local::now().date_naive()));
         }
         if ui.small_button("消す").clicked() {
             out = Some(DateEdit::Clear);

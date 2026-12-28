@@ -31,7 +31,7 @@ struct Tool {
 const TOOLS: &[Tool] = &[
     Tool {
         name: "search",
-        description: "ノートを全文検索する。空白区切りはAND、\"…\" でフレーズ、tag:名前 でタグ、path:文字列 でパスを絞り込む。一致した行を返す",
+        description: "ノートを全文検索する。空白区切りはAND、A OR B、-除外、( )、\"…\" でフレーズ、/正規表現/、tag:名前、path:文字列、file:文字列、line:(…)（同じ行）、section:(…)（同じ見出しの下）で絞り込む。一致した行を返す",
         args: &[
             ("query", "string", "検索条件", true),
             ("limit", "integer", "最大件数（既定50）", false),
