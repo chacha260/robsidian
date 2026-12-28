@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # `cargo build --release` でできた実行ファイルを、配布の形にまとめる。
 #   packaging/package.sh <タグ> <OS の名前>
-# できるもの: robsidian-<タグ>-<OS の名前>.zip（Windows）/ .tar.gz（macOS・Linux）
+# できるもの: robsidian-<タグ>-<OS の名前>.zip と -setup.exe（Windows）/ .tar.gz（macOS・Linux）
 set -euo pipefail
 
 tag=$1
@@ -38,6 +38,13 @@ Linux)
 *)
   cp $bin/robsidian.exe $bin/rob.exe "$dir/"
   7z a "$dir.zip" "$dir" >/dev/null
+  # インストーラー（Inno Setup）
+  iscc="/c/Program Files (x86)/Inno Setup 6/ISCC.exe"
+  if [ ! -f "$iscc" ] && [ -n "${CI:-}" ]; then
+    choco install innosetup --yes --no-progress --version 6.7.1
+  fi
+  # `/D…` を、Git Bash がパスとして書き換えないようにする
+  MSYS_NO_PATHCONV=1 "$iscc" /Qp "/DVersion=$version" "/DOutput=$dir-setup" packaging/windows/robsidian.iss
   ;;
 esac
-ls -l "$dir" "$dir".*
+ls -l "$dir" "$dir"[.-]*

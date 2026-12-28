@@ -45,6 +45,16 @@ use eframe::egui;
 
 fn main() -> eframe::Result {
     robsidian_core::proc::for_gui();
+    // アンインストーラーから呼ばれる。このアプリが登録したリンクだけを外す
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|a| a == "--remove-links")
+    {
+        for scheme in robsidian_core::uri::SCHEMES {
+            let _ = url_scheme::set(scheme, false);
+        }
+        return Ok(());
+    }
     let start = app::Start::new(std::env::args_os().nth(1), config::Config::load());
     // もう開いていれば、その窓に任せて終わる
     if config::run_dir().is_some_and(|d| instance::send(&d, &start.request())) {

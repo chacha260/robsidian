@@ -38,9 +38,14 @@ jobs:
       - name: Package
         shell: bash
         run: packaging/package.sh ci "${{ runner.os }}"
+      - name: Check the installer (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: packaging/windows/check-installer.ps1 robsidian-ci-Windows-setup.exe
       - uses: actions/upload-artifact@v4
         with:
           name: robsidian-${{ matrix.os }}
           path: |
             robsidian-ci-*.zip
+            robsidian-ci-*-setup.exe
             robsidian-ci-*.tar.gz
