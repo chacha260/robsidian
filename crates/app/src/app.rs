@@ -13,6 +13,7 @@ use crate::hover::{self, PreviewHover};
 use crate::math_view;
 use crate::preview;
 use crate::props_ui::PropsPanel;
+use crate::replace_view::{self, ReplaceView};
 use crate::settings::SettingsView;
 use crate::sidebar;
 use crate::unused_view::{self, UnusedView};
@@ -72,6 +73,8 @@ enum Command {
     OpenVault,
     Find,
     Replace,
+    /// vault 全体の置換
+    ReplaceAll,
     FindNext,
     FindPrev,
     Settings,
@@ -151,6 +154,7 @@ impl Command {
             Command::NewFromTemplate => "new note from template create",
             Command::Find => "find in note search",
             Command::Replace => "replace in note find",
+            Command::ReplaceAll => "replace all notes vault search substitute",
             Command::FindNext => "find next match",
             Command::FindPrev => "find previous match",
             Command::Settings => "settings preferences options config",
@@ -215,7 +219,7 @@ impl Command {
             Command::Record => f.audio,
             Command::Palette => f.command_palette,
             Command::QuickSwitch => f.quick_switcher,
-            Command::SearchAll => f.search,
+            Command::SearchAll | Command::ReplaceAll => f.search,
             Command::Daily => f.daily_notes,
             Command::ToggleGraph => f.graph,
             Command::History => f.file_recovery,
@@ -302,6 +306,11 @@ const COMMANDS: &[CommandEntry] = &[
         Some((Modifiers::SHIFT, Key::F3)),
     ),
     (Command::Find, "ノート内を検索", Some((CTRL, Key::F))),
+    (
+        Command::ReplaceAll,
+        "vault全体で置換",
+        Some((CTRL_SHIFT, Key::H)),
+    ),
     (Command::Replace, "ノート内で置換", Some((CTRL, Key::H))),
     (
         Command::FindNext,
@@ -453,6 +462,8 @@ enum Action {
     /// すべてのノートでプロパティの名前を変える（元の名前, 新しい名前）
     RenameProperty(String, String),
     Search(String),
+    /// vault 全体の置換を、検索の欄にこの文字を入れて開く
+    ReplaceAll(String),
     Dialog(Dialog),
     OpenVault(PathBuf),
     Run(Command),
@@ -933,6 +944,7 @@ pub struct App {
     tag_tree: Option<(u64, Vec<sidebar::TagNode>)>,
     /// 使っていない添付ファイルの一覧
     unused: Option<UnusedView>,
+    replace_all: Option<ReplaceView>,
     /// 閉じたタブ（新しいものが後ろ）
     closed: Vec<ClosedTab>,
     /// OS から落とされて、まだ行き先の決まっていないファイル
@@ -1058,6 +1070,7 @@ impl App {
             calendar_marks: None,
             tag_tree: None,
             unused: None,
+            replace_all: None,
             closed: Vec::new(),
             dropped: None,
             landing: Vec::new(),
@@ -2176,21 +2189,15 @@ impl App {
                     self.open_history(&path);
                 }
             }
+            Command::ReplaceAll => {
+                let text = self.selected_line(ctx).unwrap_or_default();
+                self.open_replace_all(text);
+            }
             Command::Find | Command::Replace => {
                 if self.cfg.view_mode == ViewMode::Preview {
                     self.cfg.view_mode = ViewMode::Live;
                 }
-                // 1行だけ選択していれば、それを検索語にする
-                let selected = self.current().and_then(|tab| {
-                    let state = TextEdit::load_state(ctx, editor_id(&tab.path))?;
-                    let r = state.cursor.char_range()?.as_sorted_char_range();
-                    let (a, b) = (
-                        editor::byte_of_char(&tab.text, r.start.0),
-                        editor::byte_of_char(&tab.text, r.end.0),
-                    );
-                    let t = &tab.text[a..b];
-                    (!t.is_empty() && !t.contains('\n')).then(|| t.to_string())
-                });
+                let selected = self.selected_line(ctx);
                 let bar = self.find.get_or_insert_with(|| FindBar {
                     query: find::Query::default(),
                     replace: String::new(),
@@ -3106,6 +3113,65 @@ impl App {
             Some(false) => self.commit_message = None,
             None => {}
         }
+    }
+
+    /// 1行の中だけを選択していれば、その文字（検索の欄に入れる）
+    fn selected_line(&self, ctx: &egui::Context) -> Option<String> {
+        let tab = self.current()?;
+        let state = TextEdit::load_state(ctx, editor_id(&tab.path))?;
+        let r = state.cursor.char_range()?.as_sorted_char_range();
+        let (a, b) = (
+            editor::byte_of_char(&tab.text, r.start.0),
+            editor::byte_of_char(&tab.text, r.end.0),
+        );
+        let t = &tab.text[a..b];
+        (!t.is_empty() && !t.contains('\n')).then(|| t.to_string())
+    }
+
+    /// vault 全体の置換を開く。`text` は検索の欄に入れておく文字
+    fn open_replace_all(&mut self, text: String) {
+        // 開いているノートの、まだ保存していない編集も対象にする
+        self.save_all();
+        self.replace_all = Some(ReplaceView::new(text));
+    }
+
+    fn replace_all_ui(&mut self, ctx: &egui::Context) {
+        use replace_view::Outcome;
+        let (Some(view), Some(vault)) = (self.replace_all.as_mut(), self.vault.as_mut()) else {
+            return;
+        };
+        let colors = self.theme.colors(self.cfg.dark);
+        let (undo, changes) = match view.show(ctx, vault, &colors) {
+            None => return,
+            Some(Outcome::Close) => {
+                self.replace_all = None;
+                return;
+            }
+            Some(Outcome::Open(path, line)) => {
+                self.replace_all = None;
+                self.open_note(&path, Some(line));
+                return;
+            }
+            Some(Outcome::Write(changes)) => (false, changes),
+            Some(Outcome::Undo(changes)) => (true, changes),
+        };
+        let (done, result) = robsidian_core::replace::write(vault, changes);
+        let what = if undo {
+            "元に戻しました"
+        } else {
+            "書き換えました"
+        };
+        let mut msg = vec![format!("{}件のノートを{what}", result.updated.len())];
+        msg.extend(skipped_message(&result.skipped));
+        let back = if undo {
+            Vec::new()
+        } else {
+            done.into_iter().map(|c| c.reversed()).collect()
+        };
+        view.finished(msg.join("\n"), back);
+        self.generation += 1;
+        self.git.mark_stale();
+        self.sync_tabs();
     }
 
     fn unused_ui(&mut self, ctx: &egui::Context) {
@@ -4416,6 +4482,7 @@ impl App {
                 self.show_graph = false;
             }
             Action::OpenExternal(path) => self.open_external(&path),
+            Action::ReplaceAll(text) => self.open_replace_all(text),
             Action::FollowLink { target, from } => self.follow_link(&target, &from),
             Action::PlayAudio(path) => self.toggle_audio(&path),
             Action::RunPlugin(pi, ci) => self.run_plugin(pi, ci, ctx),
@@ -4574,6 +4641,8 @@ impl App {
             || self.settings.is_some()
             || self.trust_prompt.is_some()
             || self.commit_message.is_some()
+            || self.replace_all.is_some()
+            || self.unused.is_some()
         {
             return;
         }
@@ -4973,6 +5042,15 @@ impl App {
                                 }));
                             }
                         }
+                    }
+                    if ui
+                        .small_button("置換…")
+                        .on_hover_text(
+                            "vault 全体で置き換える（変わる所を確かめてから書き換えます）",
+                        )
+                        .clicked()
+                    {
+                        actions.push(Action::ReplaceAll(plain_term(query)));
                     }
                 });
                 if !self.search_errors.is_empty() {
@@ -8589,6 +8667,20 @@ fn path_list(ui: &mut egui::Ui, paths: &[String]) {
     }
 }
 
+/// 検索の条件が1つの語かフレーズだけなら、その文字。`tag:` や除外などの条件があれば空
+fn plain_term(query: &str) -> String {
+    let phrase = query.strip_prefix('"').and_then(|q| q.strip_suffix('"'));
+    match phrase {
+        Some(p) if !p.contains('"') => p.to_string(),
+        _ if query.starts_with('-')
+            || query.contains([' ', '　', ':', '(', ')', '"', '/', '[']) =>
+        {
+            String::new()
+        }
+        _ => query.to_string(),
+    }
+}
+
 fn skipped_message(skipped: &[(String, String)]) -> Option<String> {
     let (path, why) = skipped.first()?;
     Some(format!(
@@ -9096,6 +9188,7 @@ impl App {
         self.dialog_ui(&ctx);
         self.history_ui(&ctx);
         self.unused_ui(&ctx);
+        self.replace_all_ui(&ctx);
         self.external_ui(&ctx);
         self.settings_ui(&ctx);
         self.file_dialog.update(&ctx);

@@ -953,7 +953,11 @@ impl Vault {
                     let _ = history::snapshot_with(&self.root, rel, &old.text, self.history_limits);
                 }
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if expected.is_some() {
+                    bail!("外部で消されていたため書き換えませんでした");
+                }
+            }
             // 中身を確かめられないものは上書きしない
             Err(e) => return Err(e).with_context(|| format!("failed to read {rel}")),
         }
@@ -963,11 +967,21 @@ impl Vault {
     /// ノートを保存する（アトミック書き込み）。上書きされる内容はローカル履歴に残す。
     /// UTF-8 でないノートは、書き換えずにエラーを返す。
     pub fn write_note(&mut self, rel: &str, text: &str) -> Result<()> {
+        self.write_expecting(rel, text, None)
+    }
+
+    /// 今のファイルの内容が `expected` のときだけ保存する
+    pub fn write_note_if(&mut self, rel: &str, text: &str, expected: &str) -> Result<()> {
+        self.write_expecting(rel, text, Some(expected))
+    }
+
+    fn write_expecting(&mut self, rel: &str, text: &str, expected: Option<&str>) -> Result<()> {
         let abs = self.checked(rel)?;
-        if let Some(parent) = abs.parent() {
+        // 今の内容を確かめて書くときは、フォルダもあるはず
+        if let (Some(parent), None) = (abs.parent(), expected) {
             fs::create_dir_all(parent)?;
         }
-        self.overwrite(rel, text, None)?;
+        self.overwrite(rel, text, expected)?;
         self.register_dirs(rel);
         let old = self
             .notes

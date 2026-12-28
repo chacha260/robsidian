@@ -25,6 +25,7 @@ mod preview;
 mod profile;
 mod props_ui;
 mod recorder;
+mod replace_view;
 mod ribbon;
 mod settings;
 mod sidebar;

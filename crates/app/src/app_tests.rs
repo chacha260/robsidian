@@ -4,7 +4,7 @@
 //! タブ・ファイルの中身。
 
 use super::*;
-use egui_kittest::Harness;
+use egui_kittest::{kittest::Queryable, Harness};
 
 struct Ui {
     h: Harness<'static, Option<App>>,
@@ -479,9 +479,48 @@ fn renaming_a_tag_changes_open_notes() {
 }
 
 /// ファイル一覧の操作
+#[test]
+fn replacing_in_all_notes_and_back() {
+    let mut ui = Ui::new(&[("a.md", "foo\nfoo"), ("b.md", "Foo"), ("c.md", "x")]);
+    ui.end("a.md");
+    ui.typing(" foo");
+    ui.key(CTRL_SHIFT, Key::H);
+    ui.typing("foo");
+    // 置換の欄に打つ（検索の欄の次は「大文字小文字」と「正規表現」のボタン）
+    ui.keys(&[Key::Tab, Key::Tab, Key::Tab]);
+    ui.typing("bar");
+    // 保存していなかった編集も対象になる
+    ui.h.get_by_label("選んだ4か所を置換");
+    // 1件外す（a.md の見出し・1行目・2行目2つ・b.md の見出し・1行目の順）
+    let boxes: Vec<_> =
+        ui.h.get_all_by_role(egui::accesskit::Role::CheckBox)
+            .collect();
+    boxes[1].click();
+    ui.frames(3);
+    ui.h.get_by_label("選んだ3か所を置換").click();
+    ui.frames(4);
+    assert_eq!(ui.text(), "foo\nbar bar");
+    assert_eq!(ui.saved("a.md"), "foo\nbar bar");
+    assert_eq!(ui.saved("b.md"), "bar");
+    ui.h.get_by_label("2件のノートをまとめて元に戻す").click();
+    ui.frames(4);
+    assert_eq!(ui.text(), "foo\nfoo foo");
+    assert_eq!(ui.saved("b.md"), "Foo");
+    ui.keys(&[Key::Escape]);
+    assert!(ui.app().replace_all.is_none());
+}
+
+#[test]
+fn plain_search_terms() {
+    assert_eq!(plain_term("rust"), "rust");
+    assert_eq!(plain_term("\"a b\""), "a b");
+    for q in ["tag:x", "a b", "-a", "/x/"] {
+        assert_eq!(plain_term(q), "", "{q}");
+    }
+}
+
 mod files {
     use super::*;
-    use egui_kittest::kittest::Queryable as _;
 
     impl Ui {
         /// 一覧の行の場所（ノートを開いているとタブにも同じ名前があるので、左側のものを探す）
