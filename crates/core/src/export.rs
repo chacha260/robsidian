@@ -1,9 +1,13 @@
-//! `rob export`: vaultを静的なHTMLサイトとして書き出す。
+//! HTML への書き出し。vault 全体を静的なサイトにする（`rob export`）か、1つのノートを、画像も入れた
+//! 1つのファイルにする（「ブラウザで開いて印刷」と `rob export --note`）。
 
+use crate::parse::LinkKind;
+use crate::vault::{file_name, parent_dir};
+use crate::{block, mathml, parse, Vault};
 use anyhow::{bail, Context, Result};
+use base64::Engine as _;
 use pulldown_cmark::{html, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
-use robsidian_core::vault::{file_name, parent_dir};
-use robsidian_core::{block, parse, LinkKind, Vault};
+
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::fs;
@@ -12,8 +16,8 @@ use std::path::Path;
 const STYLE: &str = r#":root { color-scheme: light dark; --fg: #222; --bg: #fff; --dim: #777; --accent: #1a6fd6; --code: #f2f3f5; }
 @media (prefers-color-scheme: dark) { :root { --fg: #ddd; --bg: #1b1c1f; --dim: #888; --accent: #6cb6ff; --code: #26292f; } }
 body { margin: 0; background: var(--bg); color: var(--fg); font: 16px/1.7 system-ui, "Hiragino Sans", "Yu Gothic", "Noto Sans CJK JP", sans-serif; }
-.math { font-family: "Cambria Math", "STIX Two Math", "Times New Roman", serif; font-style: italic; }
-div.math { text-align: center; margin: 1em 0; font-size: 1.1em; }
+math { font-family: "Cambria Math", "STIX Two Math", "Latin Modern Math", math, serif; }
+.callout { color: var(--fg); }
 nav { padding: 12px 24px; border-bottom: 1px solid color-mix(in srgb, var(--dim) 30%, transparent); }
 main { max-width: 760px; margin: 0 auto; padding: 24px; }
 a { color: var(--accent); text-decoration: none; } a:hover { text-decoration: underline; }
@@ -25,6 +29,121 @@ img { max-width: 100%; }
 .backlinks { margin-top: 48px; padding-top: 12px; border-top: 1px solid color-mix(in srgb, var(--dim) 30%, transparent); font-size: 14px; }
 .tags a { margin-right: 8px; }
 "#;
+
+/// 1つのファイルにするときの見た目の足し。印刷では、明るい色にして、図や表の途中で改ページしない
+const PRINT_STYLE: &str = r#".embed { border-left: 3px solid var(--accent); }
+.nolink { color: inherit; }
+@page { margin: 18mm; }
+@media print {
+  :root { color-scheme: light; --fg: #000; --bg: #fff; --dim: #555; --accent: #1a4fa0; --code: #f2f3f5; }
+  body { font-size: 11pt; } main { max-width: none; padding: 0; }
+  h1, h2, h3, h4, h5, h6 { break-after: avoid; }
+  pre, blockquote, table, img, math[display="block"] { break-inside: avoid; }
+  pre { white-space: pre-wrap; }
+}
+"#;
+
+/// 飛び先の無いリンクの印
+const NO_LINK: &str = "robsidian-no-link:";
+
+/// 書き出し方
+enum Mode<'a> {
+    /// サイト。ほかのノートへのリンクはページへのリンクにし、使った添付ファイルを覚える
+    Site(&'a mut Vec<String>),
+    /// 1つのファイル。画像は中に入れ、埋め込んだノートは展開する（値は、残りの入れ子の深さ）
+    Single(usize),
+}
+
+/// 画像を HTML の中に入れる形（`data:`）にする。画像でないか、読めなければ None
+fn data_uri(vault: &Vault, rel: &str) -> Option<String> {
+    let ext = rel.rsplit_once('.')?.1.to_lowercase();
+    let kind = match ext.as_str() {
+        "png" | "gif" | "webp" | "bmp" | "avif" => ext.as_str(),
+        "jpg" | "jpeg" => "jpeg",
+        "svg" => "svg+xml",
+        _ => return None,
+    };
+    let bytes = fs::read(vault.abs(rel)).ok()?;
+    let body = base64::engine::general_purpose::STANDARD.encode(bytes);
+    Some(format!("data:image/{kind};base64,{body}"))
+}
+
+/// 埋め込みの `|300` や `|300x200`（幅と高さ）
+fn image_size(alias: Option<&str>) -> Option<(u32, Option<u32>)> {
+    let alias = alias?.trim();
+    match alias.split_once(['x', 'X']) {
+        Some((w, h)) => Some((w.trim().parse().ok()?, Some(h.trim().parse().ok()?))),
+        None => Some((alias.parse().ok()?, None)),
+    }
+}
+
+fn image_tag(alt: &str, src: &str, size: Option<(u32, Option<u32>)>) -> String {
+    let size = match size {
+        Some((w, Some(h))) => format!(" width=\"{w}\" height=\"{h}\""),
+        Some((w, None)) => format!(" width=\"{w}\""),
+        None => String::new(),
+    };
+    format!("<img src=\"{src}\" alt=\"{}\"{size}>", html_escape(alt))
+}
+
+/// `![[ノート#見出し]]` の中身を、引用の形の Markdown にする
+fn embedded(vault: &Vault, rel: &str, heading: Option<&str>, depth: usize) -> Option<String> {
+    let note = vault.note(rel)?;
+    let part = match heading.filter(|h| !h.is_empty()) {
+        Some(h) => {
+            let lines = block::section(&note.text, h)?;
+            let some = note.text.lines().skip(lines.start).take(lines.len());
+            some.collect::<Vec<_>>().join("\n")
+        }
+        None => note.text.clone(),
+    };
+    let md = rewrite_links(vault, rel, &part, &mut Mode::Single(depth));
+    let title = match heading.filter(|h| !h.is_empty() && !h.starts_with('^')) {
+        Some(h) => format!("{} › {h}", note.name),
+        None => note.name.clone(),
+    };
+    let mut out = format!("> <strong>{}</strong>\n>\n", html_escape(&title));
+    for line in md.trim().lines() {
+        let _ = writeln!(out, "> {line}");
+    }
+    // 後ろに続く段落を、引用に含めない
+    out.push('\n');
+    Some(out)
+}
+
+/// コールアウトの最初の行 `> [!tip]- 題` を、太字の題にする（コードブロックの中は変えない）
+fn callout_titles(md: &str) -> String {
+    let mut out = String::with_capacity(md.len());
+    let mut fence = None;
+    for line in md.split_inclusive('\n') {
+        // 引用の中のコードブロックも見る
+        let inner = line.trim_start_matches(['>', ' ', '\t']);
+        match fence {
+            Some(open) => {
+                if parse::closes_fence(inner, open) {
+                    fence = None;
+                }
+            }
+            None => {
+                fence = parse::fence_marker(inner);
+                if let Some((kind, len)) = block::callout_kind(line) {
+                    let quote = line.find("[!").unwrap_or(0);
+                    let title = line[quote + len..].trim();
+                    let title = if title.is_empty() { &kind } else { title };
+                    let quote = &line[..quote];
+                    let _ = write!(
+                        out,
+                        "{quote}<strong class=\"callout\">{title}</strong>\n{}\n",
+                        quote.trim_end()
+                    );
+                    continue;
+                }
+            }
+        }
+        out.push_str(line);
+    }
+    out
+}
 
 /// `#` の後ろの指定（見出しか `^id`）に対応する、ページの中のアンカー
 fn anchor(want: &str) -> String {
@@ -72,7 +191,7 @@ fn page_of(note: &str) -> String {
 }
 
 /// ノートの本文のリンクを、書き出し先のHTMLへのリンクに書き換えたMarkdownにする。
-fn rewrite_links(vault: &Vault, path: &str, text: &str, attachments: &mut Vec<String>) -> String {
+fn rewrite_links(vault: &Vault, path: &str, text: &str, mode: &mut Mode) -> String {
     // コメント（%%…%%）は載せない。`^id` は、リンクの飛び先にする
     let text = &*block::visible(text, |id| {
         format!(" <span id=\"^{}\"></span>", id.to_lowercase())
@@ -111,36 +230,68 @@ fn rewrite_links(vault: &Vault, path: &str, text: &str, attachments: &mut Vec<St
                 Some(h) => format!("{} › {h}", link.target),
                 None => link.target.clone(),
             });
+        let escaped = label.replace(']', "\\]");
         match link.kind {
             LinkKind::Wiki => {
-                let rep = match (note, file) {
-                    (_, Some(f)) if link.embed => {
-                        attachments.push(f.to_string());
-                        format!("![{}]({})", html_escape(&link.target), relative(path, f))
+                let rep = match (note, file, &mut *mode) {
+                    (_, Some(f), _) if link.embed => {
+                        let size = image_size(link.alias.as_deref());
+                        let src = match mode {
+                            Mode::Site(attachments) => {
+                                attachments.push(f.to_string());
+                                Some(relative(path, f))
+                            }
+                            Mode::Single(_) => data_uri(vault, f),
+                        };
+                        match src {
+                            Some(src) => image_tag(&link.target, &src, size),
+                            // 音声や PDF は、1つのファイルには入れない
+                            None => html_escape(&label),
+                        }
                     }
-                    (Some(n), _) => format!(
-                        "[{}]({}{anchor})",
-                        label.replace(']', "\\]"),
-                        relative(path, &page_of(n))
-                    ),
-                    (None, Some(f)) => {
-                        attachments.push(f.to_string());
-                        format!("[{}]({})", label.replace(']', "\\]"), relative(path, f))
+                    (Some(n), _, Mode::Single(depth)) => {
+                        // 1行に単独で書いた埋め込みは、中身を入れる
+                        let start = text[..link.full.start].rfind('\n').map_or(0, |i| i + 1);
+                        let end = text[link.full.end..].find('\n');
+                        let end = end.map_or(text.len(), |i| link.full.end + i);
+                        let alone = text[start..end].trim() == &text[link.full.clone()];
+                        let body = (link.embed && alone && *depth > 0)
+                            .then(|| embedded(vault, n, link.heading.as_deref(), *depth - 1))
+                            .flatten();
+                        body.unwrap_or(escaped)
                     }
-                    (None, None) => {
+                    (Some(n), _, Mode::Site(_)) => {
+                        format!("[{escaped}]({}{anchor})", relative(path, &page_of(n)))
+                    }
+                    (None, Some(f), Mode::Site(attachments)) => {
+                        attachments.push(f.to_string());
+                        format!("[{escaped}]({})", relative(path, f))
+                    }
+                    (None, Some(_), Mode::Single(_)) => escaped,
+                    (None, None, _) => {
                         format!("<span class=\"unresolved\">{}</span>", html_escape(&label))
                     }
                 };
                 out.replace_range(link.full.clone(), &rep);
             }
             LinkKind::Markdown => {
-                let rep = match (note, file) {
-                    (Some(n), _) => format!("{}{anchor}", relative(path, &page_of(n))),
-                    (None, Some(f)) => {
+                let rep = match (note, file, &mut *mode) {
+                    (Some(n), _, Mode::Site(_)) => {
+                        format!("{}{anchor}", relative(path, &page_of(n)))
+                    }
+                    (None, Some(f), Mode::Site(attachments)) => {
                         attachments.push(f.to_string());
                         relative(path, f)
                     }
-                    (None, None) => continue,
+                    (None, Some(f), Mode::Single(_)) if link.embed => match data_uri(vault, f) {
+                        Some(src) => src,
+                        None => continue,
+                    },
+                    // 別のファイルへは飛べないので、文字だけにする（`render` で落とす）
+                    (Some(_), _, Mode::Single(_)) | (None, Some(_), Mode::Single(_)) => {
+                        NO_LINK.to_string()
+                    }
+                    (None, None, _) => continue,
                 };
                 out.replace_range(link.span.clone(), &rep);
             }
@@ -158,25 +309,20 @@ fn render(md: &str) -> String {
         | Options::ENABLE_MATH;
     let mut events: Vec<Event> = Vec::new();
     let mut heading: Option<(HeadingLevel, Vec<Event>)> = None;
+    let mut no_link = false;
     for e in Parser::new_ext(md, options) {
-        // 数式は1行の文字に直す（元のTeXは title に残す）
         let e = match e {
-            Event::InlineMath(tex) => Event::InlineHtml(
-                format!(
-                    "<span class=\"math\" title=\"{}\">{}</span>",
-                    html_escape(&tex),
-                    html_escape(&robsidian_core::math::to_unicode(&tex))
-                )
-                .into(),
-            ),
-            Event::DisplayMath(tex) => Event::Html(
-                format!(
-                    "<div class=\"math\" title=\"{}\">{}</div>\n",
-                    html_escape(&tex),
-                    html_escape(&robsidian_core::math::to_unicode(&tex))
-                )
-                .into(),
-            ),
+            Event::InlineMath(tex) => Event::InlineHtml(mathml::from_tex(&tex, false).into()),
+            Event::DisplayMath(tex) => {
+                Event::Html(format!("{}\n", mathml::from_tex(&tex, true)).into())
+            }
+            Event::Start(Tag::Link { dest_url, .. }) if dest_url.starts_with(NO_LINK) => {
+                no_link = true;
+                Event::InlineHtml("<span class=\"nolink\">".into())
+            }
+            Event::End(TagEnd::Link) if std::mem::take(&mut no_link) => {
+                Event::InlineHtml("</span>".into())
+            }
             e => e,
         };
         match e {
@@ -222,6 +368,32 @@ fn page(title: &str, root: &str, site: &str, body: &str) -> String {
     )
 }
 
+/// 1つのノートを、画像も入れた1つの HTML にする。
+///
+/// ノートに書かれた HTML はそのまま入るので、スクリプトは動かないようにする（人からもらったノートを、
+/// 手元のファイルとしてブラウザで開くため）
+pub fn single(vault: &Vault, rel: &str) -> Result<String> {
+    const DEPTH: usize = 3;
+    let note = vault
+        .note(rel)
+        .with_context(|| format!("not found: {rel}"))?;
+    let md = rewrite_links(vault, rel, &note.text, &mut Mode::Single(DEPTH));
+    let body = render(&callout_titles(&md));
+    // 本文が題（`# …`）で始まらなければ、ノートの名前を題にする
+    let title = if body.trim_start().starts_with("<h1") {
+        String::new()
+    } else {
+        format!("<h1>{}</h1>\n", html_escape(&note.name))
+    };
+    Ok(format!(
+        "<!doctype html>\n<html lang=\"ja\"><head><meta charset=\"utf-8\">\
+<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; img-src data: https:; style-src 'unsafe-inline'\">\
+<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\
+<title>{t}</title><style>\n{STYLE}{PRINT_STYLE}</style></head>\n<body><main>\n{title}{body}</main></body></html>\n",
+        t = html_escape(&note.name),
+    ))
+}
+
 /// 書き出したページ数を返す。
 pub fn run(vault: &Vault, out: &Path, force: bool) -> Result<usize> {
     if out.exists() && fs::read_dir(out)?.next().is_some() && !force {
@@ -256,8 +428,9 @@ pub fn run(vault: &Vault, out: &Path, force: bool) -> Result<usize> {
                 .filter(|s| !s.is_empty())
                 .count(),
         );
-        let md = rewrite_links(vault, &note.path, &note.text, &mut attachments);
-        let mut body = render(&md);
+        let mode = &mut Mode::Site(&mut attachments);
+        let md = rewrite_links(vault, &note.path, &note.text, mode);
+        let mut body = render(&callout_titles(&md));
         if !shown[&*note.path].tags.is_empty() {
             let tags: Vec<String> = shown[&*note.path]
                 .tags
@@ -342,6 +515,46 @@ mod tests {
     use super::*;
 
     #[test]
+    fn one_note_in_one_file() {
+        let dir = tempfile::tempdir().unwrap();
+        for (path, text) in [
+            (
+                "a.md",
+                "---\nx: 1\n---\n![[img/p.png|120]] ![](img/p.png) ![[音.wav]]\n\n[[b]] [外](https://example.com) [中](b.md) [節](#節)\n\n![[b#要点]]\n続き\n\n> [!tip]- 便利 *な* 題\n> 中身\n\n```\n> [!note] コード\n[[b]]\n```\n\n%%秘密%%\n\n$x^2$\n\n## 節\n<script>alert(1)</script>\n",
+            ),
+            ("b.md", "前\n# 要点\n要点の[[a|文]]\n![[b]]\n# 後\nx"),
+            ("img/p.png", "png"),
+            ("音.wav", ""),
+        ] {
+            let abs = dir.path().join(path);
+            fs::create_dir_all(abs.parent().unwrap()).unwrap();
+            fs::write(abs, text).unwrap();
+        }
+        let v = Vault::open(dir.path()).unwrap();
+        let html = single(&v, "a.md").unwrap();
+        for want in [
+            "<h1>a</h1>",
+            "<img src=\"data:image/png;base64,cG5n\" alt=\"img/p.png\" width=\"120\">",
+            "<img src=\"data:image/png;base64,cG5n\" alt=\"\" />",
+            "<p>b <a href=\"https://example.com\">外</a> <span class=\"nolink\">中</span>",
+            "<a href=\"#%E7%AF%80\">節</a>",
+            "<strong>b › 要点</strong>",
+            "要点の文",
+            "<p>続き</p>",
+            "<strong class=\"callout\">便利 <em>な</em> 題</strong>",
+            "&gt; [!note] コード\n[[b]]",
+            "<msup>",
+            "default-src 'none'",
+        ] {
+            assert!(html.contains(want), "{want}\n{html}");
+        }
+        for never in ["秘密", "b.html", NO_LINK, "[!tip]", "x: 1"] {
+            assert!(!html.contains(never), "{never}\n{html}");
+        }
+        assert!(single(&v, "無い.md").is_err());
+    }
+
+    #[test]
     fn exports_a_site() {
         let dir = tempfile::tempdir().unwrap();
         let files = [
@@ -367,11 +580,11 @@ mod tests {
         assert!(deep.contains("<h2 id=\"part-2\">Part 2</h2>"));
         assert!(deep.contains("href=\"../Home.html\""));
         assert!(
-            deep.contains("<span class=\"math\" title=\"x^2\">x²</span>"),
+            deep.contains("<msup><mrow><mi>x</mi></mrow><mrow><mn>2</mn></mrow></msup>"),
             "{deep}"
         );
         assert!(
-            deep.contains("<div class=\"math\" title=\"\\frac{a}{b}\">a/b</div>"),
+            deep.contains("<math display=\"block\"><semantics><mrow><mfrac>"),
             "{deep}"
         );
         assert!(deep.contains("<section class=\"backlinks\">") || !deep.contains("バックリンク"));

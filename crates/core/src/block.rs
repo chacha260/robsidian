@@ -298,6 +298,27 @@ impl Block {
     }
 }
 
+/// コールアウトの最初の行（`> [!種類]` 、折りたたみの `+` `-` 付きも）なら、
+/// (小文字の種類, 引用記号の後ろから数えた記法の長さ)。
+pub fn callout_kind(line: &str) -> Option<(String, usize)> {
+    let t = line.trim_start().strip_prefix('>')?.trim_start();
+    let rest = t.strip_prefix("[!")?;
+    let end = rest.find(']')?;
+    let kind = &rest[..end];
+    if kind.is_empty()
+        || !kind
+            .chars()
+            .all(|c| c.is_alphanumeric() || c == '-' || c == '_')
+    {
+        return None;
+    }
+    let mut len = 2 + end + 1;
+    if matches!(t.as_bytes().get(len), Some(b'+' | b'-')) {
+        len += 1;
+    }
+    Some((kind.to_lowercase(), len))
+}
+
 /// 見出しをリンクの `#…` と比べる形にする。Obsidian は、リンクに書けない記号（`#^|:%[]`）を空白にして書く。
 /// GitHub 風の `#my-heading` とも合うように、空白は `-` にする
 pub(crate) fn heading_key(text: &str) -> String {

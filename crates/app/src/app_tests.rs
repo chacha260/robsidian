@@ -165,8 +165,7 @@ fn block_completion_marks_the_target() {
 fn links_open_tabs_at_the_target() {
     let mut ui = Ui::new(&[("a.md", "[[b#^x]]"), ("b.md", "# 見出し\n\n一\n\n二 ^x\n")]);
     ui.end("a.md");
-    let ctx = ui.h.ctx.clone();
-    ui.app().follow_link("b#^x", "a.md", &ctx);
+    ui.app().follow_link("b#^x", "a.md");
     ui.frames(3);
     assert_eq!(ui.paths(), ["a.md", "b.md"]);
     let app = ui.app();

@@ -102,6 +102,7 @@ enum Command {
     Table(Op),
     RenameHeading,
     UnusedFiles,
+    Print,
 }
 
 const CTRL: Modifiers = Modifiers::COMMAND;
@@ -131,6 +132,7 @@ impl Command {
             Command::ReopenTab => "reopen closed tab undo close",
             Command::TogglePin => "pin unpin tab",
             Command::RenameHeading => "rename heading",
+            Command::Print => "print pdf export html browser",
             Command::UnusedFiles => "unused attachments files clean up orphan images",
             Command::NextTab => "next tab",
             Command::PrevTab => "previous prev tab",
@@ -361,6 +363,7 @@ const COMMANDS: &[CommandEntry] = &[
         "見出しを改名（リンクも書き換える）",
         None,
     ),
+    (Command::Print, "ブラウザで開いて印刷（PDF）", None),
     (Command::UnusedFiles, "使っていない添付ファイルの整理", None),
     (Command::InsertTable, "表を挿入", None),
     (Command::Table(Op::RowAbove), "表: 上に行を追加", None),
@@ -1532,7 +1535,10 @@ impl App {
         }
     }
 
-    fn follow_link(&mut self, target: &str, from: &str, ctx: &egui::Context) {
+    fn follow_link(&mut self, target: &str, from: &str) {
+        if editor::is_url(target) {
+            return self.open_url(target);
+        }
         let (target, heading) = match target.split_once('#') {
             Some((t, h)) => (t.trim(), Some(h)),
             None => (target.trim(), None),
@@ -1550,7 +1556,7 @@ impl App {
                 // 録音などの音声は、その場で鳴らす（もう一度で止める）
                 self.toggle_audio(&file);
             } else {
-                self.open_external(&file, ctx);
+                self.open_external(&file);
             }
         } else if !target.is_empty() {
             // Obsidianと同じく、存在しないリンクを開くとノートを作る
@@ -1774,11 +1780,23 @@ impl App {
         }
     }
 
-    fn open_external(&mut self, rel: &str, ctx: &egui::Context) {
-        if let Some(vault) = &self.vault {
-            let abs = vault.abs(rel).display().to_string().replace('\\', "/");
-            let slash = if abs.starts_with('/') { "" } else { "/" };
-            ctx.open_url(egui::OpenUrl::new_tab(format!("file://{slash}{abs}")));
+    /// ファイルを既定のアプリで開く
+    fn open_external(&mut self, rel: &str) {
+        use crate::open::{file, Opened};
+        let Some(vault) = &self.vault else { return };
+        match file(&vault.abs(rel)) {
+            Opened::Yes => {}
+            Opened::Revealed => self.toast(format!(
+                "プログラムとして動くファイルなので、開かずに場所を見せました: {rel}"
+            )),
+            Opened::No => self.toast(format!("開けません: {rel}")),
+        }
+    }
+
+    /// URL を既定のブラウザで開く
+    fn open_url(&mut self, url: &str) {
+        if !crate::open::url(url) {
+            self.toast(format!("開けない URL です: {url}"));
         }
     }
 
@@ -2068,6 +2086,26 @@ impl App {
                 }
             }
             Command::ReopenTab => self.reopen_tab(),
+            Command::Print => {
+                self.save_all();
+                let (Some(path), Some(vault)) = (current, self.vault.as_ref()) else {
+                    self.toast("ノートを開いてから使ってください");
+                    return;
+                };
+                match vault.write_print(&path) {
+                    Ok(file) => {
+                        let msg = match crate::open::file(&file) {
+                            crate::open::Opened::Yes => {
+                                "ブラウザで開きました。ブラウザの印刷（Ctrl+P）から、PDF にもできます"
+                                    .to_string()
+                            }
+                            _ => format!("ブラウザを開けません。書き出した HTML: {}", file.display()),
+                        };
+                        self.toast(msg);
+                    }
+                    Err(e) => self.toast(format!("書き出せません: {e:#}")),
+                }
+            }
             Command::UnusedFiles => {
                 self.save_all();
                 if let Some(vault) = self.vault.as_mut() {
@@ -2112,10 +2150,11 @@ impl App {
             Command::ToggleRight => self.cfg.show_right = !self.cfg.show_right,
             Command::FollowLink => {
                 if let Some(tab) = self.current() {
-                    if let Some(target) = editor::link_at(&tab.text, tab.cursor.min(tab.text.len()))
+                    if let Some(target) =
+                        editor::follow_at(&tab.text, tab.cursor.min(tab.text.len()))
                     {
                         let from = tab.path.clone();
-                        self.follow_link(&target, &from, ctx);
+                        self.follow_link(&target, &from);
                     }
                 }
             }
@@ -3076,7 +3115,7 @@ impl App {
         match view.show(ctx, vault) {
             None => {}
             Some(unused_view::Outcome::Close) => self.unused = None,
-            Some(unused_view::Outcome::Open(path)) => self.open_external(&path, ctx),
+            Some(unused_view::Outcome::Open(path)) => self.open_external(&path),
             Some(unused_view::Outcome::Delete(paths)) => {
                 self.unused = None;
                 self.delete(&paths);
@@ -4376,8 +4415,8 @@ impl App {
                 self.base_view = None;
                 self.show_graph = false;
             }
-            Action::OpenExternal(path) => self.open_external(&path, ctx),
-            Action::FollowLink { target, from } => self.follow_link(&target, &from, ctx),
+            Action::OpenExternal(path) => self.open_external(&path),
+            Action::FollowLink { target, from } => self.follow_link(&target, &from),
             Action::PlayAudio(path) => self.toggle_audio(&path),
             Action::RunPlugin(pi, ci) => self.run_plugin(pi, ci, ctx),
             Action::NewCanvas => {
@@ -4444,7 +4483,7 @@ impl App {
             }
             Action::RevealInOs(path) => {
                 let Some(vault) = &self.vault else { return };
-                if !tree::reveal_in_os(&vault.abs(&path)) {
+                if !crate::open::reveal(&vault.abs(&path)) {
                     self.toast("OS のファイル一覧を開けません");
                 }
             }
@@ -5596,8 +5635,7 @@ impl App {
                 }
                 Some(Outcome::OpenUrl(url)) => ui.ctx().open_url(egui::OpenUrl::new_tab(url)),
                 Some(Outcome::OpenExternal(path)) => {
-                    let ctx = ui.ctx().clone();
-                    self.open_external(&path, &ctx);
+                    self.open_external(&path);
                 }
                 Some(Outcome::Close) => self.canvas_view = None,
                 None => {}
@@ -5622,8 +5660,7 @@ impl App {
                     actions.push(Action::Open(path, None));
                 }
                 Some(Outcome::OpenExternal(path)) => {
-                    let ctx = ui.ctx().clone();
-                    self.open_external(&path, &ctx);
+                    self.open_external(&path);
                 }
                 Some(Outcome::Close) => self.base_view = None,
                 None => {}
@@ -7089,7 +7126,7 @@ impl App {
         }
         // Ctrl+クリックでリンクを辿る
         if response.clicked() && ctx.input(|i| i.modifiers.command) {
-            if let Some(target) = editor::link_at(&tab.text, tab.cursor.min(tab.text.len())) {
+            if let Some(target) = editor::follow_at(&tab.text, tab.cursor.min(tab.text.len())) {
                 actions.push(Action::FollowLink {
                     target,
                     from: tab.path.clone(),
@@ -8833,7 +8870,7 @@ fn editor_menu(
     read_only: bool,
 ) -> Option<Option<Action>> {
     let mut picked = None;
-    if editor::link_at(text, at).is_some() {
+    if editor::follow_at(text, at).is_some() {
         if ui.button("リンクを開く").clicked() {
             picked = Some(Some(Action::Run(Command::FollowLink)));
         }
@@ -9069,6 +9106,20 @@ impl App {
 
         for action in actions {
             self.apply(action, &ctx);
+        }
+        // 画面の部品が出したリンク（プレビューの Web のリンクなど）を開く
+        let mut urls = Vec::new();
+        ctx.output_mut(|out| {
+            out.commands.retain(|cmd| {
+                let egui::OutputCommand::OpenUrl(open) = cmd else {
+                    return true;
+                };
+                urls.push(open.url.clone());
+                false
+            });
+        });
+        for url in urls {
+            self.open_url(&url);
         }
         self.persist_session();
         if !self.deferred_events.is_empty() {

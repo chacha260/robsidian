@@ -3,7 +3,6 @@
 //! 出力は1行1件のプレーンテキスト（`--json` でJSON）なので、
 //! fzf / xargs / jq / nushell などにそのままパイプできる。
 
-mod export;
 mod lint;
 mod mcp;
 mod serve;
@@ -119,13 +118,16 @@ enum Cmd {
         #[arg(long)]
         strict: bool,
     },
-    /// vaultを静的なHTMLサイトとして書き出す
+    /// vaultを静的なHTMLサイトとして書き出す（`--note` なら、1つのノートを1つのHTMLファイルに）
     Export {
-        /// 書き出し先のフォルダ
+        /// 書き出し先のフォルダ（`--note` のときはファイル）
         out: PathBuf,
-        /// 空でないフォルダにも書き出す
+        /// 空でないフォルダや、すでにあるファイルにも書き出す
         #[arg(long)]
         force: bool,
+        /// このノートだけを、画像も入れた1つのHTMLファイルにする（ブラウザで開いて印刷できる）
+        #[arg(long)]
+        note: Option<String>,
     },
     /// タグを改名する（本文の #タグ と子タグ、frontmatterの tags）
     TagRename { old: String, new: String },
@@ -637,8 +639,29 @@ fn run(cli: Cli) -> Result<()> {
                 std::process::exit(1);
             }
         }
-        Cmd::Export { out: dest, force } => {
-            let n = export::run(&vault, &dest, force)?;
+        Cmd::Export {
+            out: dest,
+            force,
+            note: Some(note),
+        } => {
+            let rel = note_arg(&vault, &note)?;
+            if dest.exists() && !force {
+                bail!(
+                    "{} はすでにあります（上書きするなら --force）",
+                    dest.display()
+                );
+            }
+            let html = robsidian_core::export::single(&vault, &rel)?;
+            std::fs::write(&dest, html)
+                .with_context(|| format!("failed to write {}", dest.display()))?;
+            eprintln!("{rel} を {} に書き出しました", dest.display());
+        }
+        Cmd::Export {
+            out: dest,
+            force,
+            note: None,
+        } => {
+            let n = robsidian_core::export::run(&vault, &dest, force)?;
             eprintln!("{n}ページを {} に書き出しました", dest.display());
         }
         Cmd::TagRename { old, new } => {

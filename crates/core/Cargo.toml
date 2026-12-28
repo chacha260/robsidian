@@ -23,6 +23,8 @@ chardetng = "1.0.0"
 unicode-width = "0.2"
 aho-corasick = "1.1.5"
 unicode-normalization = "0.1.26"
+pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }
+base64 = "0.23.1"
 
 [target.'cfg(unix)'.dependencies]
 # 止まらないコマンドを、子のプロセスごと止める（プロセスグループに送る）

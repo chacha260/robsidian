@@ -658,26 +658,7 @@ pub fn embed_only(line: &str) -> Option<String> {
     (!target.is_empty()).then(|| target.to_string())
 }
 
-/// コールアウトの最初の行（`> [!種類]` 、折りたたみの `+` `-` 付きも）なら、
-/// (小文字の種類, 引用記号の後ろから数えた記法の長さ)。
-pub fn callout_kind(line: &str) -> Option<(String, usize)> {
-    let t = line.trim_start().strip_prefix('>')?.trim_start();
-    let rest = t.strip_prefix("[!")?;
-    let end = rest.find(']')?;
-    let kind = &rest[..end];
-    if kind.is_empty()
-        || !kind
-            .chars()
-            .all(|c| c.is_alphanumeric() || c == '-' || c == '_')
-    {
-        return None;
-    }
-    let mut len = 2 + end + 1;
-    if matches!(t.as_bytes().get(len), Some(b'+' | b'-')) {
-        len += 1;
-    }
-    Some((kind.to_lowercase(), len))
-}
+pub use robsidian_core::block::callout_kind;
 
 /// 折りたためるコールアウトなら、最初に開いているか（`+` なら開、`-` なら閉）。
 pub fn callout_fold(line: &str) -> Option<bool> {
@@ -1742,6 +1723,57 @@ pub fn link_at(text: &str, byte_pos: usize) -> Option<String> {
     })
 }
 
+/// Web かメールの URL か
+pub fn is_url(target: &str) -> bool {
+    URL_SCHEMES.iter().any(|s| {
+        let head = target.get(..s.len());
+        head.is_some_and(|h| h.eq_ignore_ascii_case(s))
+    })
+}
+
+const URL_SCHEMES: [&str; 3] = ["https://", "http://", "mailto:"];
+
+/// カーソル位置で開けるもの: ノートへのリンクか、`[文字](https://…)`・本文に書いた URL
+pub fn follow_at(text: &str, byte_pos: usize) -> Option<String> {
+    link_at(text, byte_pos).or_else(|| url_at(text, byte_pos))
+}
+
+fn url_at(text: &str, byte_pos: usize) -> Option<String> {
+    let start = text[..byte_pos].rfind('\n').map_or(0, |i| i + 1);
+    let line = text[start..].lines().next().unwrap_or("");
+    let pos = byte_pos - start;
+    let mut from = 0;
+    while let Some(at) = URL_SCHEMES
+        .iter()
+        .filter_map(|s| line[from..].find(s))
+        .min()
+        .map(|i| from + i)
+    {
+        // 空白・全角の句読点と括弧・閉じる側だけの `)` で終わる
+        let mut depth = 0;
+        let len = line[at..].find(|c: char| {
+            depth += i32::from(c == '(') - i32::from(c == ')');
+            depth < 0 || c.is_whitespace() || "<>\"`、。，．「」『』（）【】".contains(c)
+        });
+        let end = at + len.unwrap_or(line.len() - at);
+        let url = line[at..end].trim_end_matches(['.', ',', ';', ':', '!', '?', '*', '_']);
+        let in_link = line[..at].ends_with("](");
+        let range = if in_link {
+            let open = line[..at - 2].rfind('[').unwrap_or(at);
+            open..end + usize::from(line[end..].starts_with(')'))
+        } else {
+            at..at + url.len()
+        };
+        if range.start <= pos && pos <= range.end {
+            let url = if in_link { &line[at..end] } else { url };
+            return Some(url.to_string());
+        }
+        // 終わりの文字の手前までは見終わった（見つけた所より必ず先へ進む）
+        from = end;
+    }
+    None
+}
+
 /// カーソルが `[[入力途中` の中にあれば、その開始バイト位置（`[[` の直後）を返す。
 pub fn completion_start(text: &str, cursor: usize) -> Option<usize> {
     let line_start = text[..cursor].rfind('\n').map_or(0, |i| i + 1);
@@ -1817,6 +1849,22 @@ impl RowIndex {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn urls_under_the_cursor() {
+        let t =
+            "見る（https://a.jp/b_(c)?x=1）。\n[文](https://b.jp/z) と mailto:x@y.jp、http://c.jp.";
+        let at = |s: &str| follow_at(t, t.find(s).unwrap());
+        assert_eq!(at("https://a").as_deref(), Some("https://a.jp/b_(c)?x=1"));
+        assert_eq!(at("文]").as_deref(), Some("https://b.jp/z"));
+        assert_eq!(at("https://b").as_deref(), Some("https://b.jp/z"));
+        assert_eq!(at("mailto").as_deref(), Some("mailto:x@y.jp"));
+        assert_eq!(at("c.jp").as_deref(), Some("http://c.jp"));
+        assert_eq!(at("見る"), None);
+        assert_eq!(at("と mail"), None);
+        assert_eq!(follow_at("[[a]] https://x.jp", 2).as_deref(), Some("a"));
+        assert!(is_url("HTTPS://x") && !is_url("httpsノート") && !is_url("あ"));
+    }
 
     #[test]
     fn plugin_completion_trigger() {

@@ -17,6 +17,7 @@ mod history_view;
 mod hover;
 mod math_view;
 mod mermaid;
+mod open;
 mod panes;
 mod player;
 mod plugins;

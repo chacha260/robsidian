@@ -1701,6 +1701,23 @@ impl Vault {
         Ok(())
     }
 
+    /// ノートを印刷用の HTML 1つにして `.robsidian/print/` に書き、その場所を返す。前に書いたものは消す。
+    /// 一時フォルダに置かないのは、ほかの人から読めることと、開けないブラウザがあるため
+    /// （Ubuntu の Firefox は、`/tmp` とホームの直下の隠しフォルダを読めない）
+    pub fn write_print(&self, rel: &str) -> Result<PathBuf> {
+        let html = crate::export::single(self, rel)?;
+        let dir = self.root.join(".robsidian").join("print");
+        if dir.is_dir() {
+            fs::remove_dir_all(&dir)?;
+        }
+        fs::create_dir_all(&dir)?;
+        // URL として開くので、特別な意味になる文字を避ける
+        let name = strip_note_ext(file_name(rel)).replace([' ', '#', '?', '%'], "-");
+        let path = dir.join(format!("{name}.html"));
+        atomic_write(&path, html.as_bytes())?;
+        Ok(path)
+    }
+
     /// テンプレートを置くフォルダ。Obsidianの設定（`.obsidian/templates.json` の folder）、
     /// 無ければ `templates`。
     pub fn template_folder(&self) -> String {
