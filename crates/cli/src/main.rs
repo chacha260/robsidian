@@ -129,6 +129,25 @@ enum Cmd {
         #[arg(long)]
         note: Option<String>,
     },
+    /// すべてのノートの本文を置き換える（既定は変わる行を見せるだけ。`--write` で書き換える）
+    Replace {
+        #[arg(allow_hyphen_values = true)]
+        search: String,
+        #[arg(allow_hyphen_values = true)]
+        with: String,
+        /// 正規表現で探す（置き換え後の文字に `$1` などが使える）
+        #[arg(short = 'E', long)]
+        regex: bool,
+        /// 大文字小文字を区別する
+        #[arg(short, long)]
+        case: bool,
+        /// このフォルダの下だけ
+        #[arg(short, long, default_value = "")]
+        folder: String,
+        /// 書き換える（元の内容は履歴に残る）
+        #[arg(short, long)]
+        write: bool,
+    },
     /// タグを改名する（本文の #タグ と子タグ、frontmatterの tags）
     TagRename { old: String, new: String },
     /// 見出しを改名し、その見出しへのリンクを追従させる
@@ -663,6 +682,62 @@ fn run(cli: Cli) -> Result<()> {
         } => {
             let n = robsidian_core::export::run(&vault, &dest, force)?;
             eprintln!("{n}ページを {} に書き出しました", dest.display());
+        }
+        Cmd::Replace {
+            search,
+            with,
+            regex,
+            case,
+            folder,
+            write,
+        } => {
+            use robsidian_core::replace;
+            let query = replace::Query {
+                text: search,
+                case,
+                regex,
+            };
+            let plans = replace::plan(&vault, &query, &with, &folder)
+                .map_err(|e| anyhow::anyhow!("正規表現の誤り: {e}"))?;
+            let count: usize = plans.iter().map(|p| p.hits.len()).sum();
+            if write {
+                let changes = plans.iter().filter_map(|p| p.change(|_| true)).collect();
+                let (_, done) = replace::write(&mut vault, changes);
+                if out.json {
+                    out.value(&json!(done))?;
+                } else {
+                    eprintln!("{}件のノートを書き換えました", done.updated.len());
+                    print_skipped(&done.skipped);
+                    out.lines(done.updated)?;
+                }
+            } else if out.json {
+                let v: Vec<_> = plans
+                    .iter()
+                    .flat_map(|p| p.hits.iter().map(move |h| (p, h)))
+                    .map(|(p, h)| {
+                        json!({"path": p.path, "line": h.line + 1,
+                               "old": p.text[h.range.clone()], "new": h.with})
+                    })
+                    .collect();
+                out.value(&json!(v))?;
+            } else {
+                for p in &plans {
+                    for h in &p.hits {
+                        let (before, after) = p.around(h);
+                        let old = &p.text[h.range.clone()];
+                        for (mark, middle) in [('-', old), ('+', h.with.as_str())] {
+                            for line in format!("{before}{middle}{after}").lines() {
+                                writeln!(out.w, "{}:{}:{mark} {line}", p.path, h.line + 1)?;
+                            }
+                        }
+                    }
+                }
+                out.w.flush()?;
+                eprintln!(
+                    "{}件のノートの{count}か所が変わります（書き換えるには --write）",
+                    plans.len()
+                );
+            }
         }
         Cmd::TagRename { old, new } => {
             let done = vault.rename_tag(&old, &new)?;

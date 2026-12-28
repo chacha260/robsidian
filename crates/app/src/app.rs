@@ -1,5 +1,6 @@
 //! アプリ本体: 状態管理と画面全体のレイアウト。
 
+use crate::commands::{Command, COMMANDS};
 use crate::config::{Config, FileSort, ViewMode};
 use crate::edit;
 use crate::editor;
@@ -13,6 +14,7 @@ use crate::hover::{self, PreviewHover};
 use crate::math_view;
 use crate::preview;
 use crate::props_ui::PropsPanel;
+use crate::replace_view::{self, ReplaceView};
 use crate::settings::SettingsView;
 use crate::sidebar;
 use crate::unused_view::{self, UnusedView};
@@ -20,9 +22,7 @@ use crate::vim::{self, Vim};
 use crate::workspace::{self, Workspace};
 use chrono::Datelike as _;
 use eframe::egui::text::{CCursor, CCursorRange};
-use eframe::egui::{
-    self, Align, Align2, Key, KeyboardShortcut, Layout, Modifiers, RichText, ScrollArea, TextEdit,
-};
+use eframe::egui::{self, Align, Align2, Key, Layout, Modifiers, RichText, ScrollArea, TextEdit};
 use egui_commonmark::{CommonMarkCache, CommonMarkViewer};
 use notify::Watcher as _;
 use robsidian_core::table::{self, Op};
@@ -42,364 +42,8 @@ const EMBED_ESTIMATE: f32 = 120.0;
 const EMBED_MAX: f32 = 640.0;
 const RESCAN_DELAY: Duration = Duration::from_millis(400);
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Command {
-    QuickSwitch,
-    Palette,
-    SearchAll,
-    NewNote,
-    Daily,
-    Save,
-    CloseTab,
-    CloseOthers,
-    ReopenTab,
-    TogglePin,
-    NextTab,
-    PrevTab,
-    ToggleView,
-    ToggleGraph,
-    ToggleLeft,
-    ToggleRight,
-    FollowLink,
-    Rename,
-    Delete,
-    History,
-    GoBack,
-    GoForward,
-    ToggleBookmark,
-    InsertTemplate,
-    NewFromTemplate,
-    OpenVault,
-    Find,
-    Replace,
-    FindNext,
-    FindPrev,
-    Settings,
-    ToggleVim,
-    ToggleSplit,
-    SplitDown,
-    ClosePane,
-    SwapPane,
-    AddProperty,
-    ToggleTheme,
-    Rescan,
-    GitCommit,
-    GitPull,
-    GitPush,
-    RandomNote,
-    UniqueNote,
-    ExtractNote,
-    MergeNote,
-    SaveLayout,
-    OpenLayout,
-    DeleteLayout,
-    Slides,
-    Record,
-    /// 見出しの折りたたみ
-    Fold(fold::Op),
-    InsertTable,
-    /// カーソルのある表の、行と列の操作
-    Table(Op),
-    RenameHeading,
-    UnusedFiles,
-    Print,
-}
-
-const CTRL: Modifiers = Modifiers::COMMAND;
 /// 同じノートを開いている間、関連ノートを計算し直すまでの間隔
 const RELATED_REFRESH: Duration = Duration::from_secs(5);
-const CTRL_SHIFT: Modifiers = Modifiers::COMMAND.plus(Modifiers::SHIFT);
-/// 戻る / 進むの修飾キー。macOS では Option+← が単語の移動なので、Obsidian と同じ Cmd+Option にする
-const NAV: Modifiers = if cfg!(target_os = "macos") {
-    Modifiers::COMMAND.plus(Modifiers::ALT)
-} else {
-    Modifiers::ALT
-};
-
-/// (コマンド, 表示名, ショートカット)。Shift付きを先に並べること（先に一致した方が勝つ）。
-impl Command {
-    /// コマンドパレットで英語でも検索できるようにするための語（小文字、空白区切り）。
-    fn keywords(self) -> &'static str {
-        match self {
-            Command::QuickSwitch => "open note quick switcher",
-            Command::Palette => "command palette",
-            Command::SearchAll => "search find grep",
-            Command::NewNote => "new note create",
-            Command::Daily => "daily note today journal",
-            Command::Save => "save",
-            Command::CloseTab => "close tab",
-            Command::CloseOthers => "close other tabs",
-            Command::ReopenTab => "reopen closed tab undo close",
-            Command::TogglePin => "pin unpin tab",
-            Command::RenameHeading => "rename heading",
-            Command::Print => "print pdf export html browser",
-            Command::UnusedFiles => "unused attachments files clean up orphan images",
-            Command::NextTab => "next tab",
-            Command::PrevTab => "previous prev tab",
-            Command::ToggleView => "toggle view mode live source preview split",
-            Command::ToggleGraph => "graph view",
-            Command::ToggleLeft => "toggle left sidebar files",
-            Command::ToggleRight => "toggle right sidebar backlinks outline",
-            Command::FollowLink => "follow link open",
-            Command::Rename => "rename move",
-            Command::Delete => "delete trash remove",
-            Command::History => "history restore version undo diff",
-            Command::GoBack => "go back navigate previous",
-            Command::GoForward => "go forward navigate next",
-            Command::ToggleBookmark => "bookmark star favorite pin",
-            Command::InsertTemplate => "insert template",
-            Command::NewFromTemplate => "new note from template create",
-            Command::Find => "find in note search",
-            Command::Replace => "replace in note find",
-            Command::FindNext => "find next match",
-            Command::FindPrev => "find previous match",
-            Command::Settings => "settings preferences options config",
-            Command::ToggleVim => "vim modal keybindings normal mode",
-            Command::ToggleSplit => "split pane right side by side",
-            Command::SplitDown => "split pane down below vertical",
-            Command::ClosePane => "close pane unsplit",
-            Command::SwapPane => "switch pane focus next other",
-            Command::AddProperty => "add property frontmatter metadata yaml",
-            Command::OpenVault => "open vault folder",
-            Command::ToggleTheme => "theme dark light",
-            Command::Rescan => "rescan reload refresh index",
-            Command::RandomNote => "random note open shuffle",
-            Command::UniqueNote => "unique note zettelkasten timestamp new create",
-            Command::ExtractNote => "extract selection heading note composer split refactor",
-            Command::MergeNote => "merge note composer combine join",
-            Command::SaveLayout => "save workspace layout tabs",
-            Command::OpenLayout => "open load workspace layout tabs",
-            Command::DeleteLayout => "delete remove workspace layout",
-            Command::Slides => "slides presentation present slideshow",
-            Command::Record => "audio recorder record voice microphone",
-            Command::Fold(op) => match op {
-                fold::Op::CloseAll => "fold all headings collapse",
-                fold::Op::OpenAll => "unfold all headings expand",
-                _ => "fold unfold heading toggle collapse",
-            },
-            Command::InsertTable => "insert table new markdown",
-            Command::Table(op) => match op {
-                Op::RowAbove => "table row above insert add",
-                Op::RowBelow => "table row below insert add",
-                Op::RowUp => "table row up move",
-                Op::RowDown => "table row down move",
-                Op::RowDelete => "table row delete remove",
-                Op::ColumnBefore => "table column left insert add",
-                Op::ColumnAfter => "table column right insert add",
-                Op::ColumnLeft => "table column left move",
-                Op::ColumnRight => "table column right move",
-                Op::ColumnDelete => "table column delete remove",
-                Op::AlignLeft => "table align left",
-                Op::AlignCenter => "table align center",
-                Op::AlignRight => "table align right",
-                Op::Format => "table format tidy align",
-            },
-            Command::GitCommit => "git commit snapshot save version",
-            Command::GitPull => "git pull fetch sync download remote",
-            Command::GitPush => "git push sync upload remote",
-        }
-    }
-}
-
-type CommandEntry = (Command, &'static str, Option<(Modifiers, Key)>);
-
-impl Command {
-    /// 設定の「コアプラグイン」でオフにされていないか
-    fn enabled(self, f: &crate::config::Features) -> bool {
-        match self {
-            Command::RandomNote => f.random_note,
-            Command::UniqueNote => f.unique_note,
-            Command::ExtractNote | Command::MergeNote => f.note_composer,
-            Command::SaveLayout | Command::OpenLayout | Command::DeleteLayout => f.workspaces,
-            Command::Slides => f.slides,
-            Command::Record => f.audio,
-            Command::Palette => f.command_palette,
-            Command::QuickSwitch => f.quick_switcher,
-            Command::SearchAll => f.search,
-            Command::Daily => f.daily_notes,
-            Command::ToggleGraph => f.graph,
-            Command::History => f.file_recovery,
-            Command::ToggleBookmark => f.bookmarks,
-            Command::InsertTemplate | Command::NewFromTemplate => f.templates,
-            Command::AddProperty => f.properties,
-            _ => true,
-        }
-    }
-}
-const COMMANDS: &[CommandEntry] = &[
-    (
-        Command::Palette,
-        "コマンドパレット",
-        Some((CTRL_SHIFT, Key::P)),
-    ),
-    (
-        Command::SearchAll,
-        "vault全体を検索",
-        Some((CTRL_SHIFT, Key::F)),
-    ),
-    (Command::PrevTab, "前のタブ", Some((CTRL_SHIFT, Key::Tab))),
-    (
-        Command::QuickSwitch,
-        "ノートを開く（クイックスイッチャー）",
-        Some((CTRL, Key::P)),
-    ),
-    (Command::NewNote, "新規ノート", Some((CTRL, Key::N))),
-    (
-        Command::Daily,
-        "今日のデイリーノートを開く",
-        Some((CTRL, Key::D)),
-    ),
-    (Command::Save, "保存", Some((CTRL, Key::S))),
-    (
-        Command::ReopenTab,
-        "閉じたタブを開き直す",
-        Some((CTRL_SHIFT, Key::T)),
-    ),
-    (Command::CloseTab, "タブを閉じる", Some((CTRL, Key::W))),
-    (
-        Command::CloseOthers,
-        "ほかのタブを閉じる（固定したものは残す）",
-        None,
-    ),
-    (Command::TogglePin, "タブを固定 / 固定を外す", None),
-    (Command::NextTab, "次のタブ", Some((CTRL, Key::Tab))),
-    (
-        Command::ToggleView,
-        "表示モードの切り替え（ライブ → ソース → ソースとプレビュー → プレビュー）",
-        Some((CTRL, Key::E)),
-    ),
-    (Command::ToggleGraph, "グラフビュー", Some((CTRL, Key::G))),
-    (
-        Command::ToggleLeft,
-        "左サイドバーの表示切替",
-        Some((CTRL, Key::Backslash)),
-    ),
-    (
-        Command::ToggleRight,
-        "右サイドバーの表示切替",
-        Some((CTRL, Key::J)),
-    ),
-    (
-        Command::FollowLink,
-        "カーソル位置のリンクを開く",
-        Some((CTRL, Key::Enter)),
-    ),
-    (
-        Command::Rename,
-        "現在のノートを改名/移動",
-        Some((Modifiers::NONE, Key::F2)),
-    ),
-    (Command::Delete, "現在のノートをゴミ箱へ", None),
-    (Command::History, "現在のノートの履歴（復元）", None),
-    (Command::GoBack, "戻る", Some((NAV, Key::ArrowLeft))),
-    (Command::GoForward, "進む", Some((NAV, Key::ArrowRight))),
-    (Command::ToggleBookmark, "ブックマークに追加 / 解除", None),
-    (Command::InsertTemplate, "テンプレートを挿入", None),
-    (Command::NewFromTemplate, "テンプレートから新規ノート", None),
-    (
-        Command::FindPrev,
-        "前の一致へ",
-        Some((Modifiers::SHIFT, Key::F3)),
-    ),
-    (Command::Find, "ノート内を検索", Some((CTRL, Key::F))),
-    (Command::Replace, "ノート内で置換", Some((CTRL, Key::H))),
-    (
-        Command::FindNext,
-        "次の一致へ",
-        Some((Modifiers::NONE, Key::F3)),
-    ),
-    (Command::Settings, "設定", Some((CTRL, Key::Comma))),
-    (Command::ToggleVim, "Vimキーバインドの切り替え", None),
-    (
-        Command::ToggleSplit,
-        "右に分割（ペインを左右に並べる）",
-        None,
-    ),
-    (Command::SplitDown, "下に分割（ペインを上下に並べる）", None),
-    (Command::ClosePane, "このペインを閉じる", None),
-    (Command::SwapPane, "次のペインへ移る", None),
-    (Command::AddProperty, "プロパティを追加", None),
-    (Command::OpenVault, "別のvaultを開く", Some((CTRL, Key::O))),
-    (Command::ToggleTheme, "ダーク/ライト切替", None),
-    (Command::Rescan, "vaultを再読み込み", None),
-    (Command::RandomNote, "ランダムなノートを開く", None),
-    (
-        Command::UniqueNote,
-        "ユニークノートを作成（日時の名前）",
-        None,
-    ),
-    (
-        Command::ExtractNote,
-        "選択範囲（または見出しの節）を新しいノートに切り出す",
-        None,
-    ),
-    (Command::MergeNote, "このノートを別のノートに結合", None),
-    (
-        Command::SaveLayout,
-        "ワークスペース（タブと分割の配置）を保存",
-        None,
-    ),
-    (Command::OpenLayout, "ワークスペースを開く", None),
-    (Command::DeleteLayout, "ワークスペースを削除", None),
-    (
-        Command::Slides,
-        "スライドとして表示（`---` で区切って全画面）",
-        None,
-    ),
-    (Command::Record, "録音を開始 / 停止", None),
-    (
-        Command::Fold(fold::Op::Toggle),
-        "見出しを折りたたむ / 開く",
-        None,
-    ),
-    (
-        Command::Fold(fold::Op::CloseAll),
-        "見出しをすべて折りたたむ",
-        None,
-    ),
-    (Command::Fold(fold::Op::OpenAll), "見出しをすべて開く", None),
-    (
-        Command::RenameHeading,
-        "見出しを改名（リンクも書き換える）",
-        None,
-    ),
-    (Command::Print, "ブラウザで開いて印刷（PDF）", None),
-    (Command::UnusedFiles, "使っていない添付ファイルの整理", None),
-    (Command::InsertTable, "表を挿入", None),
-    (Command::Table(Op::RowAbove), "表: 上に行を追加", None),
-    (Command::Table(Op::RowBelow), "表: 下に行を追加", None),
-    (Command::Table(Op::RowUp), "表: 行を上へ移動", None),
-    (Command::Table(Op::RowDown), "表: 行を下へ移動", None),
-    (Command::Table(Op::RowDelete), "表: 行を削除", None),
-    (Command::Table(Op::ColumnBefore), "表: 左に列を追加", None),
-    (Command::Table(Op::ColumnAfter), "表: 右に列を追加", None),
-    (Command::Table(Op::ColumnLeft), "表: 列を左へ移動", None),
-    (Command::Table(Op::ColumnRight), "表: 列を右へ移動", None),
-    (Command::Table(Op::ColumnDelete), "表: 列を削除", None),
-    (
-        Command::Table(Op::AlignLeft),
-        "表: 列を左寄せ（もう一度で解除）",
-        None,
-    ),
-    (
-        Command::Table(Op::AlignCenter),
-        "表: 列を中央寄せ（もう一度で解除）",
-        None,
-    ),
-    (
-        Command::Table(Op::AlignRight),
-        "表: 列を右寄せ（もう一度で解除）",
-        None,
-    ),
-    (Command::Table(Op::Format), "表: 桁をそろえる", None),
-    (Command::GitCommit, "gitにスナップショットをコミット", None),
-    (
-        Command::GitPull,
-        "gitでリモートの変更を取り込む（pull）",
-        None,
-    ),
-    (Command::GitPush, "gitでリモートへ送る（push）", None),
-];
 
 enum Action {
     Open(String, Option<usize>),
@@ -453,6 +97,8 @@ enum Action {
     /// すべてのノートでプロパティの名前を変える（元の名前, 新しい名前）
     RenameProperty(String, String),
     Search(String),
+    /// vault 全体の置換を、検索の欄にこの文字を入れて開く
+    ReplaceAll(String),
     Dialog(Dialog),
     OpenVault(PathBuf),
     Run(Command),
@@ -933,6 +579,9 @@ pub struct App {
     tag_tree: Option<(u64, Vec<sidebar::TagNode>)>,
     /// 使っていない添付ファイルの一覧
     unused: Option<UnusedView>,
+    replace_all: Option<ReplaceView>,
+    /// コマンドのキー（`cfg.shortcuts` を反映したもの）
+    keys: crate::shortcuts::Keys,
     /// 閉じたタブ（新しいものが後ろ）
     closed: Vec<ClosedTab>,
     /// OS から落とされて、まだ行き先の決まっていないファイル
@@ -1033,6 +682,7 @@ impl App {
     }
 
     fn with_config(ctx: &egui::Context, cfg: Config, vault_arg: Option<PathBuf>) -> Self {
+        let keys = crate::shortcuts::Keys::new(&cfg.shortcuts);
         preview::set_features(&cfg.features);
         let font = fonts::install(
             ctx,
@@ -1058,6 +708,8 @@ impl App {
             calendar_marks: None,
             tag_tree: None,
             unused: None,
+            replace_all: None,
+            keys,
             closed: Vec::new(),
             dropped: None,
             landing: Vec::new(),
@@ -1601,6 +1253,8 @@ impl App {
         use crate::ribbon::{button, Icon};
         let f = self.cfg.features;
         let recording = self.recorder.is_some();
+        let keys = &self.keys;
+        let tip = |text: &str, cmd| keys.tip(text, cmd);
         let size = 30.0;
         ui.add_space(6.0);
         ui.vertical_centered(|ui| {
@@ -1609,13 +1263,13 @@ impl App {
                 (
                     f.quick_switcher,
                     Icon::QuickSwitch,
-                    "ノートを開く（クイックスイッチャー） Ctrl+P",
+                    &tip("ノートを開く（クイックスイッチャー）", Command::QuickSwitch),
                     Some(Action::Run(Command::QuickSwitch)),
                 ),
                 (
                     f.graph,
                     Icon::Graph,
-                    "グラフビュー Ctrl+G",
+                    &tip("グラフビュー", Command::ToggleGraph),
                     Some(Action::Run(Command::ToggleGraph)),
                 ),
                 (
@@ -1627,7 +1281,7 @@ impl App {
                 (
                     f.daily_notes,
                     Icon::Daily,
-                    "今日のデイリーノート Ctrl+D",
+                    &tip("今日のデイリーノート", Command::Daily),
                     Some(Action::Run(Command::Daily)),
                 ),
                 (
@@ -1639,7 +1293,7 @@ impl App {
                 (
                     f.command_palette,
                     Icon::Palette,
-                    "コマンドパレット Ctrl+Shift+P",
+                    &tip("コマンドパレット", Command::Palette),
                     Some(Action::Run(Command::Palette)),
                 ),
                 (
@@ -2176,21 +1830,15 @@ impl App {
                     self.open_history(&path);
                 }
             }
+            Command::ReplaceAll => {
+                let text = self.selected_line(ctx).unwrap_or_default();
+                self.open_replace_all(text);
+            }
             Command::Find | Command::Replace => {
                 if self.cfg.view_mode == ViewMode::Preview {
                     self.cfg.view_mode = ViewMode::Live;
                 }
-                // 1行だけ選択していれば、それを検索語にする
-                let selected = self.current().and_then(|tab| {
-                    let state = TextEdit::load_state(ctx, editor_id(&tab.path))?;
-                    let r = state.cursor.char_range()?.as_sorted_char_range();
-                    let (a, b) = (
-                        editor::byte_of_char(&tab.text, r.start.0),
-                        editor::byte_of_char(&tab.text, r.end.0),
-                    );
-                    let t = &tab.text[a..b];
-                    (!t.is_empty() && !t.contains('\n')).then(|| t.to_string())
-                });
+                let selected = self.selected_line(ctx);
                 let bar = self.find.get_or_insert_with(|| FindBar {
                     query: find::Query::default(),
                     replace: String::new(),
@@ -3108,6 +2756,65 @@ impl App {
         }
     }
 
+    /// 1行の中だけを選択していれば、その文字（検索の欄に入れる）
+    fn selected_line(&self, ctx: &egui::Context) -> Option<String> {
+        let tab = self.current()?;
+        let state = TextEdit::load_state(ctx, editor_id(&tab.path))?;
+        let r = state.cursor.char_range()?.as_sorted_char_range();
+        let (a, b) = (
+            editor::byte_of_char(&tab.text, r.start.0),
+            editor::byte_of_char(&tab.text, r.end.0),
+        );
+        let t = &tab.text[a..b];
+        (!t.is_empty() && !t.contains('\n')).then(|| t.to_string())
+    }
+
+    /// vault 全体の置換を開く。`text` は検索の欄に入れておく文字
+    fn open_replace_all(&mut self, text: String) {
+        // 開いているノートの、まだ保存していない編集も対象にする
+        self.save_all();
+        self.replace_all = Some(ReplaceView::new(text));
+    }
+
+    fn replace_all_ui(&mut self, ctx: &egui::Context) {
+        use replace_view::Outcome;
+        let (Some(view), Some(vault)) = (self.replace_all.as_mut(), self.vault.as_mut()) else {
+            return;
+        };
+        let colors = self.theme.colors(self.cfg.dark);
+        let (undo, changes) = match view.show(ctx, vault, &colors) {
+            None => return,
+            Some(Outcome::Close) => {
+                self.replace_all = None;
+                return;
+            }
+            Some(Outcome::Open(path, line)) => {
+                self.replace_all = None;
+                self.open_note(&path, Some(line));
+                return;
+            }
+            Some(Outcome::Write(changes)) => (false, changes),
+            Some(Outcome::Undo(changes)) => (true, changes),
+        };
+        let (done, result) = robsidian_core::replace::write(vault, changes);
+        let what = if undo {
+            "元に戻しました"
+        } else {
+            "書き換えました"
+        };
+        let mut msg = vec![format!("{}件のノートを{what}", result.updated.len())];
+        msg.extend(skipped_message(&result.skipped));
+        let back = if undo {
+            Vec::new()
+        } else {
+            done.into_iter().map(|c| c.reversed()).collect()
+        };
+        view.finished(msg.join("\n"), back);
+        self.generation += 1;
+        self.git.mark_stale();
+        self.sync_tabs();
+    }
+
     fn unused_ui(&mut self, ctx: &egui::Context) {
         let (Some(view), Some(vault)) = (self.unused.as_mut(), self.vault.as_ref()) else {
             return;
@@ -3634,13 +3341,16 @@ impl App {
                     }
                     if ui
                         .small_button("↓")
-                        .on_hover_text("次 (Enter / F3)")
+                        .on_hover_text(match self.keys.text(Command::FindNext) {
+                            Some(k) => format!("次（Enter / {k}）"),
+                            None => "次（Enter）".into(),
+                        })
                         .clicked()
                     {
                         step = Some(true);
                     }
                     ui.toggle_value(&mut bar.show_replace, "置換")
-                        .on_hover_text("Ctrl+H");
+                        .on_hover_text(self.keys.tip("置換の欄を出す", Command::Replace));
                     if ui.small_button("×").on_hover_text("閉じる (Esc)").clicked() {
                         close = true;
                     }
@@ -3698,6 +3408,16 @@ impl App {
         let note = self.tabs.get(self.active).map(|t| t.path.as_str());
         let before = self.cfg.history_limits();
         let features_before = self.cfg.features;
+        // 組み込みでないコマンドのキー（重なりを知らせるため）
+        let other_keys = &mut view.shortcuts.others;
+        other_keys.clear();
+        for (cmd, key) in self.user_cmds.list.iter().zip(&self.user_cmds.keys) {
+            other_keys.extend(key.map(|k| (k, format!("ユーザーコマンド「{}」", cmd.name))));
+        }
+        for &(pi, ci, key) in &self.plugins.keys {
+            let m = &self.plugins.list[pi].manifest;
+            other_keys.push((key, format!("{}「{}」", m.name, m.command[ci].name)));
+        }
         let out = view.show(
             ctx,
             &mut self.cfg,
@@ -3706,6 +3426,9 @@ impl App {
             self.font_in_use.as_deref(),
             &self.plugins,
         );
+        if out.keys {
+            self.keys = crate::shortcuts::Keys::new(&self.cfg.shortcuts);
+        }
         if let Some(id) = &out.trust_plugin {
             self.plugin_trust = Some((id.clone(), None));
         }
@@ -4047,7 +3770,7 @@ impl App {
                 && !pinned
                 && ui
                     .small_button("×")
-                    .on_hover_text("閉じる (Ctrl+W)")
+                    .on_hover_text(self.keys.tip("閉じる", Command::CloseTab))
                     .clicked()
             {
                 actions.push(Action::CloseIn(pane, i));
@@ -4416,6 +4139,7 @@ impl App {
                 self.show_graph = false;
             }
             Action::OpenExternal(path) => self.open_external(&path),
+            Action::ReplaceAll(text) => self.open_replace_all(text),
             Action::FollowLink { target, from } => self.follow_link(&target, &from),
             Action::PlayAudio(path) => self.toggle_audio(&path),
             Action::RunPlugin(pi, ci) => self.run_plugin(pi, ci, ctx),
@@ -4574,6 +4298,8 @@ impl App {
             || self.settings.is_some()
             || self.trust_prompt.is_some()
             || self.commit_message.is_some()
+            || self.replace_all.is_some()
+            || self.unused.is_some()
         {
             return;
         }
@@ -4595,18 +4321,18 @@ impl App {
                     actions.push(Action::RunUser(i));
                 }
             }
-            for &(cmd, _, shortcut) in COMMANDS {
+            for (cmd, key) in self.keys.iter() {
                 if !cmd.enabled(&self.cfg.features) {
                     continue;
                 }
                 // Ctrl+D（半画面移動）と Ctrl+O（ジャンプリスト）はエディタに渡す
-                if vim_normal && matches!(cmd, Command::Daily | Command::OpenVault) {
+                let vim_key = key.modifiers == Modifiers::COMMAND
+                    && matches!(key.logical_key, Key::D | Key::O);
+                if vim_normal && vim_key {
                     continue;
                 }
-                if let Some((mods, key)) = shortcut {
-                    if input.consume_shortcut(&KeyboardShortcut::new(mods, key)) {
-                        actions.push(Action::Run(cmd));
-                    }
+                if input.consume_shortcut(&key) {
+                    actions.push(Action::Run(cmd));
                 }
             }
         });
@@ -4847,7 +4573,7 @@ impl App {
                 ui.horizontal(|ui| {
                     if ui
                         .button("＋ノート")
-                        .on_hover_text("新規ノート (Ctrl+N)")
+                        .on_hover_text(self.keys.tip("新規ノート", Command::NewNote))
                         .clicked()
                     {
                         actions.push(Action::Run(Command::NewNote));
@@ -4862,7 +4588,7 @@ impl App {
                     if self.cfg.features.daily_notes
                         && ui
                             .button("今日")
-                            .on_hover_text("デイリーノート (Ctrl+D)")
+                            .on_hover_text(self.keys.tip("デイリーノート", Command::Daily))
                             .clicked()
                     {
                         actions.push(Action::Run(Command::Daily));
@@ -4973,6 +4699,15 @@ impl App {
                                 }));
                             }
                         }
+                    }
+                    if ui
+                        .small_button("置換…")
+                        .on_hover_text(
+                            "vault 全体で置き換える（変わる所を確かめてから書き換えます）",
+                        )
+                        .clicked()
+                    {
+                        actions.push(Action::ReplaceAll(plain_term(query)));
                     }
                 });
                 if !self.search_errors.is_empty() {
@@ -5556,7 +5291,7 @@ impl App {
                     }
                 })
                 .response
-                .on_hover_text("表示モード（Ctrl+E で順に切り替え）");
+                .on_hover_text(self.keys.tip("表示モードを順に切り替える", Command::ToggleView));
             self.cfg.view_mode = mode;
             let split = self.panes.is_split();
             ui.menu_button("ペイン分割", |ui| {
@@ -5578,7 +5313,7 @@ impl App {
             if self.cfg.features.graph
                 && ui
                     .selectable_label(self.show_graph, "グラフ")
-                    .on_hover_text("グラフビュー (Ctrl+G)")
+                    .on_hover_text(self.keys.tip("グラフビュー", Command::ToggleGraph))
                     .clicked()
             {
                 self.show_graph = !self.show_graph;
@@ -5605,7 +5340,7 @@ impl App {
                     24.0,
                     self.cfg.show_right.then_some(on),
                 )
-                .on_hover_text("右サイドバーの表示切替 (Ctrl+J)")
+                .on_hover_text(self.keys.tip("右サイドバーの表示切替", Command::ToggleRight))
                 .clicked()
                 {
                     self.cfg.show_right = !self.cfg.show_right;
@@ -5688,11 +5423,17 @@ impl App {
             ui.vertical_centered(|ui| {
                 ui.heading("ノートが開かれていません");
                 ui.add_space(8.0);
-                ui.weak("Ctrl+P  ノートを開く / 作る");
-                ui.weak("Ctrl+N  新規ノート");
-                ui.weak("Ctrl+D  今日のデイリーノート");
-                ui.weak("Ctrl+Shift+F  全文検索");
-                ui.weak("Ctrl+Shift+P  コマンドパレット");
+                for (cmd, text) in [
+                    (Command::QuickSwitch, "ノートを開く / 作る"),
+                    (Command::NewNote, "新規ノート"),
+                    (Command::Daily, "今日のデイリーノート"),
+                    (Command::SearchAll, "全文検索"),
+                    (Command::Palette, "コマンドパレット"),
+                ] {
+                    if let Some(key) = self.keys.text(cmd) {
+                        ui.weak(format!("{key}  {text}"));
+                    }
+                }
             });
             return;
         }
@@ -7706,13 +7447,11 @@ impl App {
                                 PaletteItem::Create(name) => ui
                                     .selectable_label(selected, format!("＋ 「{name}」を新規作成")),
                                 PaletteItem::Cmd(ci) => {
-                                    let (_, label, shortcut) = COMMANDS[*ci];
+                                    let label = COMMANDS[*ci].1;
                                     ui.horizontal(|ui| {
                                         let r = ui.selectable_label(selected, label);
-                                        if let Some((mods, key)) = shortcut {
-                                            ui.weak(ui.ctx().format_shortcut(
-                                                &KeyboardShortcut::new(mods, key),
-                                            ));
+                                        if let Some(k) = self.keys.at(*ci) {
+                                            ui.weak(external::key_name(k));
                                         }
                                         r
                                     })
@@ -7730,7 +7469,7 @@ impl App {
                                     ui.horizontal(|ui| {
                                         let r = ui.selectable_label(selected, &cmd.name);
                                         if let Some(k) = key {
-                                            ui.weak(ui.ctx().format_shortcut(&k));
+                                            ui.weak(external::key_name(k));
                                         }
                                         ui.weak(format!("プラグイン「{}」", plugin.manifest.name));
                                         r
@@ -7743,7 +7482,7 @@ impl App {
                                     ui.horizontal(|ui| {
                                         let r = ui.selectable_label(selected, &cmd.name);
                                         if let Some(k) = key {
-                                            ui.weak(ui.ctx().format_shortcut(&k));
+                                            ui.weak(external::key_name(k));
                                         }
                                         ui.weak("ユーザーコマンド");
                                         r
@@ -8589,6 +8328,20 @@ fn path_list(ui: &mut egui::Ui, paths: &[String]) {
     }
 }
 
+/// 検索の条件が1つの語かフレーズだけなら、その文字。`tag:` や除外などの条件があれば空
+fn plain_term(query: &str) -> String {
+    let phrase = query.strip_prefix('"').and_then(|q| q.strip_suffix('"'));
+    match phrase {
+        Some(p) if !p.contains('"') => p.to_string(),
+        _ if query.starts_with('-')
+            || query.contains([' ', '　', ':', '(', ')', '"', '/', '[']) =>
+        {
+            String::new()
+        }
+        _ => query.to_string(),
+    }
+}
+
 fn skipped_message(skipped: &[(String, String)]) -> Option<String> {
     let (path, why) = skipped.first()?;
     Some(format!(
@@ -9096,6 +8849,7 @@ impl App {
         self.dialog_ui(&ctx);
         self.history_ui(&ctx);
         self.unused_ui(&ctx);
+        self.replace_all_ui(&ctx);
         self.external_ui(&ctx);
         self.settings_ui(&ctx);
         self.file_dialog.update(&ctx);

@@ -130,6 +130,8 @@ pub struct Config {
     pub disabled_plugins: std::collections::BTreeSet<String>,
     /// プラグインの一覧（catalog.json）の URL
     pub plugin_catalog: String,
+    /// 既定から変えたショートカット（コマンドの id → キー。空文字は割り当てなし）
+    pub shortcuts: crate::shortcuts::Overrides,
 }
 
 /// Obsidian のコアプラグインに当たる機能のオン・オフ（設定画面の「コアプラグイン」）。
@@ -235,12 +237,12 @@ pub const FEATURES: &[FeatureInfo] = &[
     },
     FeatureInfo {
         name: "コマンドパレット",
-        hint: "Ctrl+Shift+P のコマンドパレット",
+        hint: "すべての操作を名前で探して実行する（既定のキーは Ctrl+Shift+P）",
         value: |f| &mut f.command_palette,
     },
     FeatureInfo {
         name: "デイリーノート",
-        hint: "Ctrl+D と「今日」ボタン",
+        hint: "「今日」ボタンとコマンド（既定のキーは Ctrl+D）",
         value: |f| &mut f.daily_notes,
     },
     FeatureInfo {
@@ -260,7 +262,7 @@ pub const FEATURES: &[FeatureInfo] = &[
     },
     FeatureInfo {
         name: "グラフビュー",
-        hint: "Ctrl+G とツールバーの「グラフ」",
+        hint: "ツールバーの「グラフ」とコマンド（既定のキーは Ctrl+G）",
         value: |f| &mut f.graph,
     },
     FeatureInfo {
@@ -290,7 +292,7 @@ pub const FEATURES: &[FeatureInfo] = &[
     },
     FeatureInfo {
         name: "クイックスイッチャー",
-        hint: "Ctrl+P でノートを開く・作る",
+        hint: "名前でノートを開く・作る（既定のキーは Ctrl+P）",
         value: |f| &mut f.quick_switcher,
     },
     FeatureInfo {
@@ -300,7 +302,7 @@ pub const FEATURES: &[FeatureInfo] = &[
     },
     FeatureInfo {
         name: "検索",
-        hint: "左サイドバーの全文検索（Ctrl+Shift+F）",
+        hint: "左サイドバーの全文検索（既定のキーは Ctrl+Shift+F）",
         value: |f| &mut f.search,
     },
     FeatureInfo {
@@ -379,6 +381,7 @@ impl Default for Config {
             panes: None,
             trusted_commands: Default::default(),
             mermaid_command: "mmdc".into(),
+            shortcuts: Default::default(),
             features: Features::default(),
             disabled_plugins: Default::default(),
             plugin_catalog: String::new(),

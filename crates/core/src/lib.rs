@@ -18,6 +18,7 @@ pub mod plugin_catalog;
 pub mod plugin_wasm;
 pub mod props;
 pub mod related;
+pub mod replace;
 pub mod search;
 pub mod table;
 pub mod task;

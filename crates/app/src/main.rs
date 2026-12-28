@@ -4,6 +4,7 @@
 mod app;
 mod base_view;
 mod canvas_view;
+mod commands;
 mod config;
 mod edit;
 mod editor;
@@ -25,8 +26,10 @@ mod preview;
 mod profile;
 mod props_ui;
 mod recorder;
+mod replace_view;
 mod ribbon;
 mod settings;
+mod shortcuts;
 mod sidebar;
 mod theme;
 mod unused_view;

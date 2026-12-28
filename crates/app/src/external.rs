@@ -113,6 +113,15 @@ pub fn parse_key(spec: &str) -> Option<KeyboardShortcut> {
     Some(KeyboardShortcut::new(mods, key?))
 }
 
+pub fn is_mac() -> bool {
+    cfg!(target_os = "macos")
+}
+
+/// 画面に出すキーの名前（`Ctrl+Shift+P`、macOS では `Cmd+Shift+P`）
+pub fn key_name(key: KeyboardShortcut) -> String {
+    key.format(&egui::ModifierNames::NAMES, is_mac())
+}
+
 /// 修飾キーまで完全に一致したときだけキー入力を消費する。
 /// egui の `consume_shortcut` は余分な Alt/Shift を無視するので、Ctrl+Alt+D が Ctrl+D にも一致してしまう。
 pub fn consume_exact(input: &mut egui::InputState, shortcut: KeyboardShortcut) -> bool {
