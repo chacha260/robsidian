@@ -21,6 +21,7 @@ use eframe::egui::{
 };
 use egui_commonmark::{CommonMarkCache, CommonMarkViewer};
 use notify::Watcher as _;
+use robsidian_core::table::{self, Op};
 use robsidian_core::usercmd::{self, Input, Output, UserCommand};
 use robsidian_core::vault::{file_name, is_note_path, parent_dir};
 use robsidian_core::{block, parse, search, Heading, Mention, NoteHit, Vault};
@@ -84,6 +85,9 @@ enum Command {
     DeleteLayout,
     Slides,
     Record,
+    InsertTable,
+    /// カーソルのある表の、行と列の操作
+    Table(Op),
 }
 
 const CTRL: Modifiers = Modifiers::COMMAND;
@@ -147,6 +151,23 @@ impl Command {
             Command::DeleteLayout => "delete remove workspace layout",
             Command::Slides => "slides presentation present slideshow",
             Command::Record => "audio recorder record voice microphone",
+            Command::InsertTable => "insert table new markdown",
+            Command::Table(op) => match op {
+                Op::RowAbove => "table row above insert add",
+                Op::RowBelow => "table row below insert add",
+                Op::RowUp => "table row up move",
+                Op::RowDown => "table row down move",
+                Op::RowDelete => "table row delete remove",
+                Op::ColumnBefore => "table column left insert add",
+                Op::ColumnAfter => "table column right insert add",
+                Op::ColumnLeft => "table column left move",
+                Op::ColumnRight => "table column right move",
+                Op::ColumnDelete => "table column delete remove",
+                Op::AlignLeft => "table align left",
+                Op::AlignCenter => "table align center",
+                Op::AlignRight => "table align right",
+                Op::Format => "table format tidy align",
+            },
             Command::GitCommit => "git commit snapshot save version",
             Command::GitPull => "git pull fetch sync download remote",
             Command::GitPush => "git push sync upload remote",
@@ -289,6 +310,33 @@ const COMMANDS: &[CommandEntry] = &[
         None,
     ),
     (Command::Record, "録音を開始 / 停止", None),
+    (Command::InsertTable, "表を挿入", None),
+    (Command::Table(Op::RowAbove), "表: 上に行を追加", None),
+    (Command::Table(Op::RowBelow), "表: 下に行を追加", None),
+    (Command::Table(Op::RowUp), "表: 行を上へ移動", None),
+    (Command::Table(Op::RowDown), "表: 行を下へ移動", None),
+    (Command::Table(Op::RowDelete), "表: 行を削除", None),
+    (Command::Table(Op::ColumnBefore), "表: 左に列を追加", None),
+    (Command::Table(Op::ColumnAfter), "表: 右に列を追加", None),
+    (Command::Table(Op::ColumnLeft), "表: 列を左へ移動", None),
+    (Command::Table(Op::ColumnRight), "表: 列を右へ移動", None),
+    (Command::Table(Op::ColumnDelete), "表: 列を削除", None),
+    (
+        Command::Table(Op::AlignLeft),
+        "表: 列を左寄せ（もう一度で解除）",
+        None,
+    ),
+    (
+        Command::Table(Op::AlignCenter),
+        "表: 列を中央寄せ（もう一度で解除）",
+        None,
+    ),
+    (
+        Command::Table(Op::AlignRight),
+        "表: 列を右寄せ（もう一度で解除）",
+        None,
+    ),
+    (Command::Table(Op::Format), "表: 桁をそろえる", None),
     (Command::GitCommit, "gitにスナップショットをコミット", None),
     (
         Command::GitPull,
@@ -395,6 +443,11 @@ enum Dialog {
     },
     SaveLayout {
         name: String,
+    },
+    /// 表を挿入する（見出しを除く行数, 列数）
+    InsertTable {
+        rows: usize,
+        columns: usize,
     },
     /// 検索の条件に名前を付けて残す
     SaveSearch {
@@ -1320,6 +1373,26 @@ impl App {
     }
 
     /// 現在のノートのカーソル位置に文字列を挿入する。
+    /// 編集中のノートを書き換え、カーソルを置く（Ctrl+Z で戻せる）
+    fn apply_edit(&mut self, ctx: &egui::Context, edit: &edit::Edit) {
+        let Some(path) = self.current().map(|t| t.path.clone()) else {
+            return;
+        };
+        if self.refuse_read_only(&path) {
+            return;
+        }
+        let tab = &mut self.tabs[self.active];
+        if tab.text[edit.range.clone()] != edit.insert {
+            let mut text = tab.text.clone();
+            edit.apply(&mut text);
+            replace_text_undoable(ctx, tab, text, edit.select.clone());
+        }
+        // `select` は画面の中央まで送ってしまうので、カーソルだけを置く
+        tab.select = None;
+        tab.place_cursor = Some(edit.select.end);
+        tab.focus = true;
+    }
+
     fn insert_at_cursor(&mut self, text: &str) {
         let Some(tab) = self.tabs.get_mut(self.active) else {
             return;
@@ -1966,6 +2039,22 @@ impl App {
                     selected: 0,
                     slash: None,
                 });
+            }
+            Command::InsertTable => {
+                if current.is_some() {
+                    self.dialog = Some(Dialog::InsertTable {
+                        rows: 2,
+                        columns: 3,
+                    });
+                }
+            }
+            Command::Table(op) => {
+                let Some(tab) = self.current() else { return };
+                match table::apply(&tab.text, tab.cursor.min(tab.text.len()), op) {
+                    Some(Ok(edit)) => self.apply_edit(ctx, &edit),
+                    Some(Err(e)) => self.toast(e),
+                    None => self.toast("表の中にカーソルを置いてください"),
+                }
             }
             Command::SaveLayout => {
                 self.dialog = Some(Dialog::SaveLayout {
@@ -5342,24 +5431,44 @@ impl App {
                     EditKey::Enter if !smart_lists => None,
                     EditKey::Tab(_) if !smart_lists => None,
                     EditKey::Type(_) if !auto_pair => None,
-                    EditKey::Enter => edit::on_enter(text, sel.clone()).map(Some),
-                    EditKey::Tab(outdent) => edit::on_tab(text, sel.clone(), *outdent).map(Some),
+                    EditKey::Enter => table::navigate(text, sel.clone(), table::Move::Down)
+                        .or_else(|| edit::on_enter(text, sel.clone()))
+                        .map(Some),
+                    EditKey::Tab(back) => {
+                        let to = if *back {
+                            table::Move::Prev
+                        } else {
+                            table::Move::Next
+                        };
+                        table::navigate(text, sel.clone(), to)
+                            .or_else(|| edit::on_tab(text, sel.clone(), *back))
+                            .map(Some)
+                    }
                     EditKey::Checkbox => Some(Some(edit::toggle_checkbox(text, sel.clone()))),
                     EditKey::Wrap(marker) => {
                         Some(Some(edit::toggle_wrap(text, sel.clone(), marker)))
                     }
                     EditKey::Type(ch) => edit::on_type(text, sel.clone(), *ch).map(Some),
-                    EditKey::Paste(pasted) => edit::paste_url(text, sel.clone(), pasted).map(Some),
+                    EditKey::Paste(pasted) => edit::paste_url(text, sel.clone(), pasted)
+                        .or_else(|| table::paste_tsv(text, sel.clone(), pasted))
+                        .map(Some),
                     EditKey::PasteImage(_) => Some(None),
                 })
             });
             match picked {
                 Some((_, Some(change))) => {
-                    // 変更前の状態をTextEditの「元に戻す」履歴に積んでおく（Ctrl+Zで戻せるように）
-                    let mut undoer = state.undoer();
-                    undoer.add_undo(&(range.unwrap_or_default(), tab.text.clone()));
-                    state.set_undoer(undoer);
-                    change.apply(&mut tab.text);
+                    // 表のセルの移動のように、カーソルだけが動くこともある
+                    let changed = tab.text[change.range.clone()] != change.insert;
+                    if changed {
+                        // 変更前の状態をTextEditの「元に戻す」履歴に積んでおく（Ctrl+Zで戻せるように）
+                        let mut undoer = state.undoer();
+                        undoer.add_undo(&(range.unwrap_or_default(), tab.text.clone()));
+                        state.set_undoer(undoer);
+                        change.apply(&mut tab.text);
+                        tab.dirty = true;
+                        tab.edited_at = Some(Instant::now());
+                        tab.version += 1;
+                    }
                     let a = CCursor::new(editor::char_of_byte(&tab.text, change.select.start));
                     let b = CCursor::new(editor::char_of_byte(&tab.text, change.select.end));
                     let new_range = if a == b {
@@ -5370,9 +5479,6 @@ impl App {
                     state.cursor.set_char_range(Some(new_range));
                     state.store(&ctx, id);
                     tab.cursor = change.select.end;
-                    tab.dirty = true;
-                    tab.edited_at = Some(Instant::now());
-                    tab.version += 1;
                 }
                 Some((EditKey::PasteImage(image), None)) => {
                     tab.cursor = sel.end;
@@ -5691,6 +5797,10 @@ impl App {
         let mut toggle = None;
         let mut fold_toggle = None;
         let mut relayout = false;
+        // 整形して見せている表は、元の文字と場所が合わない。押したセルを覚えておき、
+        // 離したときにそのセルへカーソルを置く
+        let pressed = ctx.input(|i| i.pointer.any_pressed().then(|| i.pointer.interact_pos()));
+        let mut pressed_cell = None;
         let _deco_t = crate::profile::span("editor.paint_decos");
         let decos = tab.layouts.get(&pane).map_or(&[][..], |l| l.blocks.decos());
         for deco in decos {
@@ -5854,6 +5964,15 @@ impl App {
                             );
                         }
                         painter.hline(left..=table_right, bottom, line);
+                        if let Some(p) = pressed.flatten().filter(|p| {
+                            clip.contains(*p)
+                                && (top..bottom).contains(&p.y)
+                                && (left..table_right).contains(&p.x)
+                        }) {
+                            let col = xs.partition_point(|x| *x <= p.x).saturating_sub(1);
+                            let line = editor::byte_of_char(&tab.text, table_row.chars.start);
+                            pressed_cell = Some(table::cell(&tab.text, line, col));
+                        }
                     }
                     for x in &xs {
                         painter.vline(*x, a.top()..=b.bottom(), line);
@@ -6364,6 +6483,48 @@ impl App {
                 });
             }
         }
+
+        if pressed.is_some() {
+            ctx.data_mut(|d| d.insert_temp(id.with("pressed-cell"), pressed_cell));
+        }
+        let cell = ctx
+            .data(|d| d.get_temp::<Option<usize>>(id.with("pressed-cell")))
+            .flatten()
+            .filter(|&c| c <= tab.text.len() && tab.text.is_char_boundary(c));
+        if let Some(cell) = cell.filter(|_| {
+            response.clicked()
+                && !response.double_clicked()
+                && !response.triple_clicked()
+                && ctx.input(|i| i.modifiers.is_none())
+        }) {
+            tab.place_cursor = Some(cell);
+            tab.cursor = cell;
+            ctx.request_repaint();
+        }
+
+        // ---- 右クリックのメニュー ----
+        if response.secondary_clicked() {
+            // 選択範囲の外なら、押した所にカーソルを移す（表の行と列は、カーソルの位置で決まる）
+            if let Some(pointer) = response.interact_pointer_pos() {
+                let at = output.galley.cursor_from_pos(pointer - output.galley_pos);
+                let (a, b) = span(output.cursor_range).unwrap_or_default();
+                if a == b || !(a..=b).contains(&at.index.0) {
+                    let byte = cell.unwrap_or_else(|| editor::byte_of_char(&tab.text, at.index.0));
+                    tab.place_cursor = Some(byte);
+                    tab.cursor = byte;
+                    ctx.request_repaint();
+                }
+                tab.focus = true;
+            }
+        }
+        response.context_menu(|ui| {
+            let at = tab.cursor.min(tab.text.len());
+            let selected = span(output.cursor_range).is_some_and(|(a, b)| a != b);
+            if let Some(action) = editor_menu(ui, &tab.text, at, selected, read_only) {
+                tab.focus = true;
+                actions.extend(action);
+            }
+        });
 
         // ---- `[[` 補完 ----
         let cursor = tab.cursor.min(tab.text.len());
@@ -7386,6 +7547,19 @@ impl App {
                     input(ui, "ワークスペースを保存", "名前（同じ名前なら上書き）", name);
                     ui.weak("開いているタブと、左右の分割の配置を保存します");
                 }
+                Dialog::InsertTable { rows, columns } => {
+                    ui.heading("表を挿入");
+                    ui.add_space(4.0);
+                    egui::Grid::new("table-size").show(ui, |ui| {
+                        ui.label("列");
+                        ui.add(egui::DragValue::new(columns).range(1..=30));
+                        ui.end_row();
+                        ui.label("行（見出しを除く）");
+                        ui.add(egui::DragValue::new(rows).range(0..=200));
+                        ui.end_row();
+                    });
+                    ui.weak("表の中では、Tab で次のセル、Enter で下のセルへ移ります");
+                }
                 Dialog::SaveSearch { name, query } => {
                     input(ui, "検索を残す", "名前（同じ名前なら上書き）", name);
                     ui.add_space(4.0);
@@ -7509,6 +7683,13 @@ impl App {
                         ));
                     }
                     Err(e) => self.toast(format!("変換できません: {e:#}")),
+                }
+            }
+            Some(Dialog::InsertTable { rows, columns }) => {
+                if let Some(tab) = self.current() {
+                    let at = tab.cursor.min(tab.text.len());
+                    let edit = table::insert(&tab.text, at..at, rows, columns);
+                    self.apply_edit(ctx, &edit);
                 }
             }
             Some(Dialog::SaveSearch { name, query })
@@ -7931,6 +8112,90 @@ fn take_edit_event<T>(
         blocked |= changes_text(&events[i]);
     }
     None
+}
+
+/// 本文の右クリックのメニュー。何か選んだら Some（アプリの動作が要らないものは中身が None）
+fn editor_menu(
+    ui: &mut egui::Ui,
+    text: &str,
+    at: usize,
+    selected: bool,
+    read_only: bool,
+) -> Option<Option<Action>> {
+    let mut picked = None;
+    if editor::link_at(text, at).is_some() {
+        if ui.button("リンクを開く").clicked() {
+            picked = Some(Some(Action::Run(Command::FollowLink)));
+        }
+        ui.separator();
+    }
+    for (name, command, enabled) in [
+        (
+            "切り取り",
+            egui::ViewportCommand::RequestCut,
+            selected && !read_only,
+        ),
+        ("コピー", egui::ViewportCommand::RequestCopy, selected),
+        ("貼り付け", egui::ViewportCommand::RequestPaste, !read_only),
+    ] {
+        if ui.add_enabled(enabled, egui::Button::new(name)).clicked() {
+            ui.ctx().send_viewport_cmd(command);
+            picked = Some(None);
+        }
+    }
+    if read_only {
+        return picked;
+    }
+    ui.separator();
+    if !table::contains(text, at) {
+        if ui.button("表を挿入…").clicked() {
+            picked = Some(Some(Action::Run(Command::InsertTable)));
+        }
+        return picked;
+    }
+    let groups: [(&str, &[(&str, Op)]); 3] = [
+        (
+            "行",
+            &[
+                ("上に追加", Op::RowAbove),
+                ("下に追加", Op::RowBelow),
+                ("上へ移動", Op::RowUp),
+                ("下へ移動", Op::RowDown),
+                ("削除", Op::RowDelete),
+            ],
+        ),
+        (
+            "列",
+            &[
+                ("左に追加", Op::ColumnBefore),
+                ("右に追加", Op::ColumnAfter),
+                ("左へ移動", Op::ColumnLeft),
+                ("右へ移動", Op::ColumnRight),
+                ("削除", Op::ColumnDelete),
+            ],
+        ),
+        (
+            "列の寄せ",
+            &[
+                ("左", Op::AlignLeft),
+                ("中央", Op::AlignCenter),
+                ("右", Op::AlignRight),
+            ],
+        ),
+    ];
+    for (title, ops) in groups {
+        ui.menu_button(title, |ui| {
+            for &(name, op) in ops {
+                if ui.button(name).clicked() {
+                    picked = Some(Some(Action::Run(Command::Table(op))));
+                }
+            }
+        });
+    }
+    if ui.button("桁をそろえる").clicked() {
+        picked = Some(Some(Action::Run(Command::Table(Op::Format))));
+    }
+    picked
 }
 
 fn response_focus(output: &egui::text_edit::TextEditOutput) -> bool {

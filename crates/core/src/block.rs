@@ -109,7 +109,7 @@ pub fn display_math(lines: &[&str], n: usize) -> Option<(usize, String)> {
 }
 
 /// `lines[i]` から始まるコードブロックか表示数式の、最後の行
-fn verbatim_end(lines: &[&str], i: usize) -> Option<usize> {
+pub(crate) fn verbatim_end(lines: &[&str], i: usize) -> Option<usize> {
     let t = lines[i].trim();
     if let Some(open) = fence_marker(t) {
         let close = (i + 1..lines.len()).find(|&k| closes_fence(lines[k].trim_start(), open));

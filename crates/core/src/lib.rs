@@ -17,6 +17,7 @@ pub mod plugin_wasm;
 pub mod props;
 pub mod related;
 pub mod search;
+pub mod table;
 pub mod task;
 pub mod template;
 pub mod text;

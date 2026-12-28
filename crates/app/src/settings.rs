@@ -149,7 +149,7 @@ impl SettingsView {
                         cfg.vim = style > 0;
                         cfg.helix = style == 2;
                     });
-                ui.checkbox(&mut cfg.smart_lists, "Enterでリストを続け、Tabで字下げする");
+                ui.checkbox(&mut cfg.smart_lists, "Enterでリストを続け、Tabで字下げする（表の中では、下 / 次のセルへ移る）");
                     ui.checkbox(&mut cfg.auto_pair, "括弧を自動で閉じ、選択範囲を記号で囲む");
                     ui.horizontal(|ui| {
                         ui.label("自動保存までの時間");

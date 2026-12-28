@@ -241,3 +241,81 @@ fn vim_keys_do_not_type() {
     ui.typing("u");
     assert_eq!(ui.text(), "一\n三\n");
 }
+
+#[test]
+fn table_cells_are_walked_with_keys() {
+    let mut ui = Ui::new(&[("a.md", "| a | b |\n|---|---|")]);
+    ui.end("a.md");
+    ui.keys(&[Key::Enter]);
+    ui.typing("1");
+    ui.keys(&[Key::Tab]);
+    ui.typing("2");
+    ui.key(Modifiers::SHIFT, Key::Tab);
+    assert_eq!(ui.text(), "| a | b |\n|---|---|\n| 1 | 2 |");
+    // 移動だけなら、本文は変わったことにならない
+    let version = ui.app().tabs[0].version;
+    ui.keys(&[Key::Tab]);
+    ui.key(Modifiers::SHIFT, Key::Tab);
+    assert_eq!(ui.app().tabs[0].version, version);
+    let ctx = ui.h.ctx.clone();
+    ui.app().run(Command::Table(Op::ColumnAfter), &ctx);
+    ui.frames(3);
+    ui.typing("x");
+    assert_eq!(
+        ui.text(),
+        "| a   |     | b   |\n| --- | --- | --- |\n| 1   | x    | 2   |"
+    );
+    // 続けて打った文字は、表の操作と一緒に戻る
+    ui.key(Modifiers::COMMAND, Key::Z);
+    assert_eq!(ui.text(), "| a | b |\n|---|---|\n| 1 | 2 |");
+}
+
+#[test]
+fn spreadsheet_cells_are_pasted_as_a_table() {
+    let mut ui = Ui::new(&[("a.md", "")]);
+    ui.end("a.md");
+    ui.h.event(egui::Event::Paste("a\tb\n1\t2\n".into()));
+    ui.frames(3);
+    assert_eq!(ui.text(), "| a   | b   |\n| --- | --- |\n| 1   | 2   |\n");
+}
+
+#[test]
+fn clicking_a_drawn_table_picks_the_cell() {
+    // 2列目は、見た目では元の文字よりずっと右にある
+    let table = "| a | b |\n|---|---|\n| [[長い長い長い長い名前のノート\\|x]] | 2 |\n";
+    for button in [egui::PointerButton::Primary, egui::PointerButton::Secondary] {
+        let mut ui = Ui::new(&[("a.md", &format!("文\n\n{table}"))]);
+        ui.open("a.md", 0);
+        ui.frames(3);
+        // 描いた表の、1行目の2列目（`b`）
+        let row = {
+            let app = ui.app();
+            let layout = app.tabs[0].layouts.values().next().unwrap();
+            let deco = layout.blocks.decos().iter().find_map(|d| match &d.kind {
+                editor::DecoKind::Table(rows) => Some(rows[1].cells.clone()),
+                _ => None,
+            });
+            deco.expect("the table is drawn")
+        };
+        assert_eq!(row, ["[[長い長い長い長い名前のノート|x]]", "2"]);
+        let id = editor_id("a.md");
+        let rect = ui.h.ctx.read_response(id).unwrap().rect;
+        // 1列目は `x` の1文字の幅しかないので、2列目は左端のすぐ右から始まる
+        let pos = egui::pos2(rect.left() + 60.0, rect.top() + 104.0);
+        ui.h.event(egui::Event::PointerMoved(pos));
+        ui.frames(1);
+        for pressed in [true, false] {
+            ui.h.event(egui::Event::PointerButton {
+                pos,
+                button,
+                pressed,
+                modifiers: Modifiers::NONE,
+            });
+            ui.frames(1);
+        }
+        ui.frames(3);
+        let app = ui.app();
+        let end = app.tabs[0].text.find("| 2").unwrap() + 3;
+        assert_eq!(app.tabs[0].cursor, end, "{button:?}");
+    }
+}
