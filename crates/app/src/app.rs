@@ -48,6 +48,9 @@ enum Command {
     Daily,
     Save,
     CloseTab,
+    CloseOthers,
+    ReopenTab,
+    TogglePin,
     NextTab,
     PrevTab,
     ToggleView,
@@ -94,6 +97,7 @@ enum Command {
     InsertTable,
     /// カーソルのある表の、行と列の操作
     Table(Op),
+    RenameHeading,
 }
 
 const CTRL: Modifiers = Modifiers::COMMAND;
@@ -119,6 +123,10 @@ impl Command {
             Command::Daily => "daily note today journal",
             Command::Save => "save",
             Command::CloseTab => "close tab",
+            Command::CloseOthers => "close other tabs",
+            Command::ReopenTab => "reopen closed tab undo close",
+            Command::TogglePin => "pin unpin tab",
+            Command::RenameHeading => "rename heading",
             Command::NextTab => "next tab",
             Command::PrevTab => "previous prev tab",
             Command::ToggleView => "toggle view mode live source preview split",
@@ -235,7 +243,18 @@ const COMMANDS: &[CommandEntry] = &[
         Some((CTRL, Key::D)),
     ),
     (Command::Save, "保存", Some((CTRL, Key::S))),
+    (
+        Command::ReopenTab,
+        "閉じたタブを開き直す",
+        Some((CTRL_SHIFT, Key::T)),
+    ),
     (Command::CloseTab, "タブを閉じる", Some((CTRL, Key::W))),
+    (
+        Command::CloseOthers,
+        "ほかのタブを閉じる（固定したものは残す）",
+        None,
+    ),
+    (Command::TogglePin, "タブを固定 / 固定を外す", None),
     (Command::NextTab, "次のタブ", Some((CTRL, Key::Tab))),
     (
         Command::ToggleView,
@@ -332,6 +351,11 @@ const COMMANDS: &[CommandEntry] = &[
         None,
     ),
     (Command::Fold(fold::Op::OpenAll), "見出しをすべて開く", None),
+    (
+        Command::RenameHeading,
+        "見出しを改名（リンクも書き換える）",
+        None,
+    ),
     (Command::InsertTable, "表を挿入", None),
     (Command::Table(Op::RowAbove), "表: 上に行を追加", None),
     (Command::Table(Op::RowBelow), "表: 下に行を追加", None),
@@ -375,6 +399,10 @@ enum Action {
         target: String,
         from: String,
     },
+    /// ペインの、そのノートのほかのタブを閉じる
+    CloseOthers(usize, String),
+    /// タブを固定する / 固定を外す
+    TogglePin(String),
     /// ファイルやフォルダを、フォルダへ移す
     MoveFiles(Vec<String>, String),
     /// OS から落とされたファイルを、フォルダへ写す
@@ -480,6 +508,13 @@ enum Dialog {
     SaveLayout {
         name: String,
     },
+    /// 見出し `old`（`line` 行目）を改名し、リンクを追従させる
+    RenameHeading {
+        path: String,
+        line: usize,
+        old: String,
+        new: String,
+    },
     /// 表を挿入する（見出しを除く行数, 列数）
     InsertTable {
         rows: usize,
@@ -539,6 +574,26 @@ struct Tab {
     plugin_edit: Option<u64>,
     /// 折りたたんだ見出し
     folds: Folds,
+}
+
+/// 開き直すために覚えておく、閉じたタブ
+struct ClosedTab {
+    path: String,
+    pane: usize,
+    /// ペインの中の並び
+    index: usize,
+    cursor: usize,
+}
+
+impl Dialog {
+    fn rename_heading(path: &str, heading: &parse::Heading) -> Self {
+        Self::RenameHeading {
+            path: path.to_string(),
+            line: heading.line,
+            old: heading.text.clone(),
+            new: heading.text.clone(),
+        }
+    }
 }
 
 /// 1つのペインでの、エディタの組版
@@ -827,6 +882,8 @@ pub struct App {
     search_errors: Vec<String>,
     focus_search: bool,
     files: tree::FileList,
+    /// 閉じたタブ（新しいものが後ろ）
+    closed: Vec<ClosedTab>,
     /// OS から落とされて、まだ行き先の決まっていないファイル
     dropped: Option<(Vec<PathBuf>, Instant)>,
     /// このフレームで行き先を決めるファイル
@@ -943,6 +1000,7 @@ impl App {
             search_errors: Vec::new(),
             focus_search: false,
             files: tree::FileList::default(),
+            closed: Vec::new(),
             dropped: None,
             landing: Vec::new(),
             palette: None,
@@ -1673,6 +1731,37 @@ impl App {
         self.rename_all(&[(old.to_string(), new.to_string())]);
     }
 
+    fn rename_heading(&mut self, path: &str, line: usize, old: &str, new: &str) {
+        self.save_all();
+        let Some(vault) = self.vault.as_mut() else {
+            return;
+        };
+        // 確認の窓を開いている間に、外部で変わっていたらやめる
+        vault.reload(path);
+        let same = vault.note(path).is_some_and(|n| {
+            let mut headings = n.parsed.headings.iter();
+            headings.any(|h| h.line == line && h.text == old)
+        });
+        if !same {
+            self.toast("ノートが変わったため、見出しを改名しませんでした");
+            return;
+        }
+        match vault.rename_heading(path, line, new) {
+            Ok(done) => {
+                self.generation += 1;
+                self.sync_tabs();
+                let others = done.updated.iter().filter(|p| *p != path).count();
+                let mut msg = vec!["見出しを改名しました".to_string()];
+                if others > 0 {
+                    msg.push(format!("ほかの{others}件のノートのリンクを更新しました"));
+                }
+                msg.extend(skipped_message(&done.skipped));
+                self.toast(msg.join("\n"));
+            }
+            Err(e) => self.toast(format!("改名できません: {e:#}")),
+        }
+    }
+
     /// 選んだファイルとフォルダを、フォルダ `dir` へ移す（リンクは追従する）
     fn move_files(&mut self, paths: &[String], dir: &str) {
         let dir = dir.trim().replace('\\', "/");
@@ -1738,7 +1827,9 @@ impl App {
             }
             self.workspace.renamed(old, &new);
             self.panes.rename(|p| workspace::moved_path(p, old, &new));
-            for (path, _) in self.nav_back.iter_mut().chain(self.nav_forward.iter_mut()) {
+            let visited = self.nav_back.iter_mut().chain(self.nav_forward.iter_mut());
+            let closed = self.closed.iter_mut().map(|c| &mut c.path);
+            for path in visited.map(|(path, _)| path).chain(closed) {
                 if let Some(moved) = workspace::moved_path(path, old, &new) {
                     *path = moved;
                 }
@@ -1926,6 +2017,28 @@ impl App {
             }
             Command::Save => self.save_all(),
             Command::CloseTab => self.close_in(self.panes.focused, self.active),
+            Command::CloseOthers => {
+                if let Some(path) = current {
+                    self.close_others(self.panes.focused, &path);
+                }
+            }
+            Command::ReopenTab => self.reopen_tab(),
+            Command::TogglePin => {
+                if let Some(path) = current {
+                    self.panes.toggle_pin(&path);
+                }
+            }
+            Command::RenameHeading => {
+                let Some(tab) = self.current() else { return };
+                let at = tab.cursor.min(tab.text.len());
+                let line = tab.text[..at].matches('\n').count();
+                // カーソルのある節の見出し
+                let headings = parse::parse(&tab.text).headings;
+                match headings.into_iter().rfind(|h| h.line <= line) {
+                    Some(h) => self.dialog = Some(Dialog::rename_heading(&tab.path, &h)),
+                    None => self.toast("カーソルの位置より上に見出しがありません"),
+                }
+            }
             Command::NextTab | Command::PrevTab => {
                 // 同じペインのタブを順に
                 let next = self.current().and_then(|t| {
@@ -3756,7 +3869,9 @@ impl App {
             let tab = &self.tabs[i];
             let selected = current.as_ref() == Some(path) && !(focused && self.show_graph);
             let mark = if tab.dirty { " ●" } else { "" };
-            let title = format!("{}{mark}", tab.title());
+            let pinned = self.panes.pinned.contains(path);
+            let pin = if pinned { "📌 " } else { "" };
+            let title = format!("{pin}{}{mark}", tab.title());
             let drag = ui.dnd_drag_source(
                 egui::Id::unique(("tab-drag", path, pane)),
                 TabDrag(path.clone(), pane),
@@ -3793,8 +3908,15 @@ impl App {
                 actions.push(Action::CloseIn(pane, i));
             }
             label.context_menu(|ui| {
-                if ui.button("閉じる").clicked() {
+                if !pinned && ui.button("閉じる").clicked() {
                     actions.push(Action::CloseIn(pane, i));
+                }
+                if ui.button("ほかのタブを閉じる").clicked() {
+                    actions.push(Action::CloseOthers(pane, path.clone()));
+                }
+                let name = if pinned { "固定を外す" } else { "固定" };
+                if ui.button(name).clicked() {
+                    actions.push(Action::TogglePin(path.clone()));
                 }
                 if self.cfg.features.bookmarks && ui.button("ブックマークに追加 / 解除").clicked()
                 {
@@ -3812,6 +3934,7 @@ impl App {
                 }
             });
             if selected
+                && !pinned
                 && ui
                     .small_button("×")
                     .on_hover_text("閉じる (Ctrl+W)")
@@ -4007,10 +4130,86 @@ impl App {
     }
 
     /// そのペインのタブを閉じる。同じノートをほかのペインにも出していれば、このペインから除くだけ
+    /// 固定したタブは閉じない
+    fn refuse_pinned(&mut self, path: &str) -> bool {
+        let pinned = self.panes.pinned.contains(path);
+        if pinned {
+            self.toast("固定したタブです。閉じるには、タブの右クリックで固定を外してください");
+        }
+        pinned
+    }
+
+    /// 閉じるタブを、開き直せるように覚える
+    fn remember_closed(&mut self, pane: usize, path: &str) {
+        const KEEP: usize = 20;
+        let Some(tab) = self.tabs.iter().find(|t| t.path == path) else {
+            return;
+        };
+        let index = self.panes.tabs(pane).iter().position(|t| t == path);
+        self.closed.push(ClosedTab {
+            path: path.to_string(),
+            pane,
+            index: index.unwrap_or(usize::MAX),
+            cursor: tab.cursor,
+        });
+        if self.closed.len() > KEEP {
+            self.closed.remove(0);
+        }
+    }
+
+    /// 最後に閉じたタブを、元のペインとカーソルの位置で開き直す
+    fn reopen_tab(&mut self) {
+        while let Some(closed) = self.closed.pop() {
+            let path = &closed.path;
+            let exists = self.vault.as_ref().is_some_and(|v| v.note(path).is_some());
+            // 元のペインを閉じていたら、いまのペインで開く
+            let pane = if self.panes.panes.contains_key(&closed.pane) {
+                closed.pane
+            } else {
+                self.panes.focused
+            };
+            // その後で消したものと、もう開いているものは飛ばす
+            if !exists || self.panes.contains(pane, path) {
+                continue;
+            }
+            self.panes.insert(pane, closed.index, path);
+            self.panes.focused = pane;
+            self.open_note(path, None);
+            let tab = &mut self.tabs[self.active];
+            tab.place_cursor = Some(closed.cursor.min(tab.text.len()));
+            return;
+        }
+        self.toast("開き直せるタブはありません");
+    }
+
+    /// `path` のほかのタブを、そのペインから閉じる（固定したものは残す）
+    fn close_others(&mut self, pane: usize, path: &str) {
+        let others: Vec<String> = self
+            .panes
+            .tabs(pane)
+            .iter()
+            .filter(|p| *p != path && !self.panes.pinned.contains(*p))
+            .cloned()
+            .collect();
+        for other in others {
+            if let Some(i) = self.tabs.iter().position(|t| t.path == other) {
+                self.close_in(pane, i);
+            }
+        }
+        if let Some(i) = self.tabs.iter().position(|t| t.path == path) {
+            self.active = i;
+            self.panes.focused = pane;
+        }
+    }
+
     fn close_in(&mut self, pane: usize, idx: usize) {
         let Some(path) = self.tabs.get(idx).map(|t| t.path.clone()) else {
             return;
         };
+        if self.refuse_pinned(&path) {
+            return;
+        }
+        self.remember_closed(pane, &path);
         if self.panes.count(&path) <= 1 {
             return self.close_tab(idx);
         }
@@ -4092,6 +4291,8 @@ impl App {
                 }
             }
             Action::CloseIn(pane, i) => self.close_in(pane, i),
+            Action::CloseOthers(pane, path) => self.close_others(pane, &path),
+            Action::TogglePin(path) => self.panes.toggle_pin(&path),
             Action::SplitWith(path, from, target, dir) => {
                 let id = self.panes.split_with(&path, from, target, dir);
                 self.focus_pane(id);
@@ -5113,9 +5314,16 @@ impl App {
             for h in headings {
                 ui.horizontal(|ui| {
                     ui.add_space(f32::from(h.level.saturating_sub(1)) * 10.0);
-                    if ui.selectable_label(false, &h.text).clicked() {
+                    let row = ui.selectable_label(false, &h.text);
+                    if row.clicked() {
                         actions.push(Action::Open(tab.path.clone(), Some(h.line)));
                     }
+                    row.context_menu(|ui| {
+                        if ui.button("見出しを改名…").clicked() {
+                            let dialog = Dialog::rename_heading(&tab.path, h);
+                            actions.push(Action::Dialog(dialog));
+                        }
+                    });
                 });
             }
         });
@@ -7760,6 +7968,12 @@ impl App {
                         "元: {path}  ・このノートへのリンクは自動で書き換えます"
                     ));
                 }
+                Dialog::RenameHeading { old, new, .. } => {
+                    input(ui, "見出しを改名", "新しい見出し", new);
+                    ui.weak(format!(
+                        "元: {old}  ・この見出しへのリンクは自動で書き換えます"
+                    ));
+                }
                 Dialog::Delete { paths } => {
                     ui.heading("ゴミ箱へ移動");
                     ui.add_space(6.0);
@@ -7904,6 +8118,12 @@ impl App {
             Some(Dialog::Rename { path, new }) if !new.trim().is_empty() => {
                 self.rename(&path, &new)
             }
+            Some(Dialog::RenameHeading {
+                path,
+                line,
+                old,
+                new,
+            }) if !new.trim().is_empty() => self.rename_heading(&path, line, &old, &new),
             Some(Dialog::Delete { paths }) => self.delete(&paths),
             Some(Dialog::MoveTo { paths, dir }) => self.move_files(&paths, &dir),
             Some(Dialog::Extract {
@@ -8457,6 +8677,18 @@ fn editor_menu(
         return picked;
     }
     ui.separator();
+    let line = text[..at].rfind('\n').map_or(0, |i| i + 1);
+    // 全体を読むのは、見出しらしい行のときだけ
+    let heading = text[line..]
+        .trim_start_matches([' ', '\t'])
+        .starts_with('#')
+        && {
+            let n = text[..line].matches('\n').count();
+            parse::parse(text).headings.iter().any(|h| h.line == n)
+        };
+    if heading && ui.button("見出しを改名…").clicked() {
+        picked = Some(Some(Action::Run(Command::RenameHeading)));
+    }
     if !table::contains(text, at) {
         if ui.button("表を挿入…").clicked() {
             picked = Some(Some(Action::Run(Command::InsertTable)));

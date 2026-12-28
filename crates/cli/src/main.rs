@@ -126,6 +126,12 @@ enum Cmd {
     },
     /// タグを改名する（本文の #タグ と子タグ、frontmatterの tags）
     TagRename { old: String, new: String },
+    /// 見出しを改名し、その見出しへのリンクを追従させる
+    HeadingRename {
+        note: String,
+        old: String,
+        new: String,
+    },
     /// UTF-8 でないノート（Shift_JIS など）を UTF-8 に変換する。元のファイルの写しを残す
     ToUtf8 {
         note: String,
@@ -627,6 +633,17 @@ fn run(cli: Cli) -> Result<()> {
         }
         Cmd::TagRename { old, new } => {
             let done = vault.rename_tag(&old, &new)?;
+            eprintln!("{}件のノートを書き換えました", done.updated.len());
+            print_skipped(&done.skipped);
+            out.lines(done.updated)?;
+        }
+        Cmd::HeadingRename { note, old, new } => {
+            let rel = note_arg(&vault, &note)?;
+            let headings = &vault.note(&rel).context("not found")?.parsed.headings;
+            let i = robsidian_core::block::find_heading(headings, &old)
+                .with_context(|| format!("見出しがありません: {old}"))?;
+            let line = headings[i].line;
+            let done = vault.rename_heading(&rel, line, &new)?;
             eprintln!("{}件のノートを書き換えました", done.updated.len());
             print_skipped(&done.skipped);
             out.lines(done.updated)?;

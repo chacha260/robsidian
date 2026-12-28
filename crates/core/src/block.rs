@@ -300,12 +300,18 @@ impl Block {
 
 /// 見出しをリンクの `#…` と比べる形にする。Obsidian は、リンクに書けない記号（`#^|:%[]`）を空白にして書く。
 /// GitHub 風の `#my-heading` とも合うように、空白は `-` にする
-fn heading_key(text: &str) -> String {
+pub(crate) fn heading_key(text: &str) -> String {
     let plain: String = text
         .chars()
         .map(|c| if "#^|:%[]".contains(c) { ' ' } else { c })
         .collect();
     parse::slug(&plain)
+}
+
+/// リンクの `#…` に書く見出し（書けない記号は空白にする）
+pub(crate) fn heading_link(text: &str) -> String {
+    let plain = text.replace(['#', '^', '|', ':', '%', '[', ']'], " ");
+    plain.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// `#` の後ろの指定に合う見出しの番号。`A#B` のような入れ子の指定は、最後の見出しで探す

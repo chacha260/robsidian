@@ -92,6 +92,9 @@ impl Workspace {
 
     /// ノート（またはフォルダ）の移動に合わせてパスを書き換える。
     pub fn renamed(&mut self, old: &str, new: &str) {
+        for panes in self.layouts.values_mut().filter_map(|l| l.panes.as_mut()) {
+            panes.rename(|p| moved_path(p, old, new));
+        }
         let in_layouts = self
             .layouts
             .values_mut()

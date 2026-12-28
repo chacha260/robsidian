@@ -212,7 +212,7 @@ pub fn closes_fence(trimmed: &str, open: (u8, usize)) -> bool {
         .is_some_and(|(ch, len)| ch == open.0 && len >= open.1 && trimmed[len..].trim().is_empty())
 }
 
-fn parse_heading(trimmed: &str, line: usize) -> Option<Heading> {
+pub(crate) fn parse_heading(trimmed: &str, line: usize) -> Option<Heading> {
     let level = trimmed.bytes().take_while(|&c| c == b'#').count();
     if !(1..=6).contains(&level) {
         return None;

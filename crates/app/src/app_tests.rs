@@ -366,6 +366,66 @@ fn folded_headings_are_stepped_over_and_opened_by_jumps() {
     assert_eq!(hidden(&mut ui), 1);
 }
 
+#[test]
+fn closed_tabs_come_back() {
+    let mut ui = Ui::new(&[("a.md", ""), ("b.md", "一二三"), ("c.md", "")]);
+    for p in ["a.md", "b.md", "c.md"] {
+        ui.open(p, 0);
+    }
+    ui.open("b.md", "一二".len());
+    ui.key(CTRL, Key::W);
+    assert_eq!(ui.paths(), ["a.md", "c.md"]);
+    ui.key(CTRL_SHIFT, Key::T);
+    // 元の並びと、カーソルの位置に戻る
+    let app = ui.app();
+    assert_eq!(app.panes.tabs(0), ["a.md", "b.md", "c.md"]);
+    assert_eq!(app.tabs[app.active].path, "b.md");
+    ui.typing("x");
+    assert_eq!(ui.text(), "一二x三");
+
+    // 固定したタブは、閉じる操作で閉じない
+    let ctx = ui.h.ctx.clone();
+    ui.app().run(Command::TogglePin, &ctx);
+    ui.key(CTRL, Key::W);
+    assert_eq!(ui.paths().len(), 3);
+    ui.open("c.md", 0);
+    ui.app().run(Command::CloseOthers, &ctx);
+    ui.frames(2);
+    assert_eq!(ui.app().panes.tabs(0), ["b.md", "c.md"]);
+    // 改名しても固定のまま
+    ui.app().rename("b.md", "d");
+    ui.frames(2);
+    assert!(ui.app().panes.pinned.contains("d.md"));
+    // 閉じた後に消したノートは飛ばす
+    ui.key(CTRL, Key::W);
+    std::fs::remove_file(ui.dir.path().join("c.md")).unwrap();
+    ui.app().vault.as_mut().unwrap().rescan();
+    ui.key(CTRL_SHIFT, Key::T);
+    assert_eq!(ui.app().panes.tabs(0), ["a.md", "d.md"]);
+}
+
+#[test]
+fn renaming_a_heading_updates_links() {
+    let mut ui = Ui::new(&[("a.md", "# 古い\n\n本文"), ("b.md", "[[a#古い]]")]);
+    ui.open("b.md", 0);
+    ui.end("a.md");
+    ui.typing("と");
+    let ctx = ui.h.ctx.clone();
+    ui.app().run(Command::RenameHeading, &ctx);
+    let Some(Dialog::RenameHeading { new, .. }) = &mut ui.app().dialog else {
+        panic!("改名の窓が出ない");
+    };
+    *new = "新しい".to_string();
+    ui.frames(2);
+    ui.keys(&[Key::Enter]);
+    assert!(ui.app().dialog.is_none());
+    assert_eq!(ui.text(), "# 新しい\n\n本文と");
+    assert_eq!(ui.saved("b.md"), "[[a#新しい]]");
+    // 開いているほかのタブにも反映される
+    let app = ui.app();
+    assert_eq!(app.tabs[0].text, "[[a#新しい]]");
+}
+
 /// ファイル一覧の操作
 mod files {
     use super::*;

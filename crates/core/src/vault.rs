@@ -4,6 +4,7 @@
 //! 本文もメモリに保持するので、検索やバックリンク表示はディスクI/Oなしで返る。
 //! Obsidianのvaultとそのまま互換（`[[wikilink]]`、`#tag`、frontmatter）。
 
+use crate::block;
 use crate::encoding;
 use crate::history;
 use crate::parse::{self, Link, LinkKind, Parsed};
@@ -31,6 +32,63 @@ pub struct Note {
     /// UTF-8 でないファイルの、推定した文字コード。`text` はその文字コードで読んだもの。
     /// あるあいだは読み取り専用（[`Vault::write_note`] は断る）
     pub encoding: Option<&'static str>,
+}
+
+/// リンクの `#` の後ろ（見出しの指定）の範囲
+fn heading_span(text: &str, link: &parse::Link) -> Option<std::ops::Range<usize>> {
+    if link.target.is_empty() && link.kind == LinkKind::Markdown {
+        // `[文字](#見出し)` は、`#見出し` の全体が範囲になっている
+        return Some(link.span.start + 1..link.span.end);
+    }
+    let rest = &text[link.span.end..];
+    let start = rest.find('#')? + 1;
+    let ends: &[char] = match link.kind {
+        LinkKind::Wiki => &['|', ']', '\n'],
+        // `<…>` の中なら、空白も名前のうち
+        LinkKind::Markdown if text[..link.span.start].ends_with('<') => &['>', '\n'],
+        LinkKind::Markdown => &[')', ' ', '\t', '\n'],
+    };
+    let len = rest[start..].find(ends)?;
+    // 表の中の `[[ノート#見出し\|別名]]`
+    let len = rest[start..start + len]
+        .strip_suffix('\\')
+        .filter(|_| rest[start + len..].starts_with('|'))
+        .map_or(len, str::len);
+    Some(link.span.end + start..link.span.end + start + len)
+}
+
+/// 見出しの指定（`A#B` の入れ子もある）のうち、`index` 番目の見出しを指す所を `new` にする
+fn heading_target(
+    raw: &str,
+    kind: LinkKind,
+    headings: &[parse::Heading],
+    index: usize,
+    new: &str,
+) -> String {
+    let rename = |part: &str| -> String {
+        let plain = match kind {
+            LinkKind::Wiki => part.trim().to_string(),
+            LinkKind::Markdown => parse::percent_decode(part),
+        };
+        if plain.starts_with('^') || block::find_heading(headings, &plain) != Some(index) {
+            return part.to_string();
+        }
+        // `#my-heading` のような書き方は、そのままの流儀で書く
+        let old = &headings[index].text;
+        let slug = plain == parse::slug(&plain)
+            && plain.to_lowercase() != old.to_lowercase()
+            && !block::heading_key(new).is_empty();
+        let text = if slug {
+            block::heading_key(new)
+        } else {
+            block::heading_link(new)
+        };
+        match kind {
+            LinkKind::Wiki => text,
+            LinkKind::Markdown => parse::percent_encode_path(&text),
+        }
+    };
+    raw.split('#').map(rename).collect::<Vec<_>>().join("#")
 }
 
 /// 移すもの1つ（パスは vault からの相対と、実際の場所）
@@ -1199,6 +1257,124 @@ impl Vault {
         rewrites
     }
 
+    /// ノート `path` の `line` 行目（0始まり）の見出しを `new` に変え、その見出しへのリンクを追従させる。
+    /// 同じ名前の見出しが複数あるとき、リンクが指すのは最初のものだけ。
+    pub fn rename_heading(&mut self, path: &str, line: usize, new: &str) -> Result<Rewritten> {
+        self.reload(path);
+        let note = self
+            .note(path)
+            .with_context(|| format!("not found: {path}"))?;
+        if let Some(encoding) = note.encoding {
+            bail!("{path}: {}", not_utf8(encoding));
+        }
+        let headings = &note.parsed.headings;
+        let index = headings
+            .iter()
+            .position(|h| h.line == line)
+            .context("見出しが見つかりません")?;
+        // 書いた後に、見出しとして読まれる文字（末尾の `#` は落ちる）
+        let new = new.split_whitespace().collect::<Vec<_>>().join(" ");
+        let new = parse::parse_heading(&format!("# {new}"), 0)
+            .map(|h| h.text)
+            .unwrap_or_default();
+        let key = block::heading_key(&new);
+        if new.is_empty() || (key.is_empty() && block::heading_link(&new).is_empty()) {
+            bail!("見出しの名前が空か、記号だけです");
+        }
+        let clash = headings.iter().enumerate().any(|(i, h)| {
+            i != index
+                && (h.text.to_lowercase() == new.to_lowercase()
+                    || (!key.is_empty() && block::heading_key(&h.text) == key))
+        });
+        if clash {
+            bail!("同じ名前の見出しがすでにあります: {new}");
+        }
+
+        // 索引を作った後に外部で変わっていたノートは、読み直してから書き換えを作り直す
+        let stale: Vec<String> = self
+            .heading_rewrites(path, index, &new)
+            .into_iter()
+            .map(|(p, _)| p)
+            .filter(|p| self.disk_text(p).as_deref() != self.note(p).map(|n| n.text.as_str()))
+            .collect();
+        for path in &stale {
+            self.reload(path);
+        }
+        let mut rewrites = self.heading_rewrites(path, index, &new);
+        // 見出しのあるノートに書けなければ、何も変えない
+        if let Some(i) = rewrites.iter().position(|(p, _)| p == path) {
+            let (_, text) = rewrites.remove(i);
+            self.write_note(path, &text)?;
+        }
+        let mut out = self.write_all(rewrites);
+        out.updated.insert(0, path.to_string());
+        Ok(out)
+    }
+
+    /// `path` の `index` 番目の見出しを `new` に変えるときの、書き換えが要るノートと本文
+    fn heading_rewrites(&self, path: &str, index: usize, new: &str) -> Vec<(String, String)> {
+        let Some(owner) = self.note(path) else {
+            return Vec::new();
+        };
+        let headings = &owner.parsed.headings;
+        let Some(heading) = headings.get(index) else {
+            return Vec::new();
+        };
+        // 見出しの行の中の、文字の範囲
+        let line_start: usize = owner
+            .text
+            .split_inclusive('\n')
+            .take(heading.line)
+            .map(str::len)
+            .sum();
+        let line = owner.text[line_start..].lines().next().unwrap_or("");
+        let marks = line.find('#').unwrap_or(0) + usize::from(heading.level);
+        let gap = line[marks..].len() - line[marks..].trim_start().len();
+        let start = line_start + marks + gap;
+        let own = start..start + heading.text.len();
+
+        let mut out = Vec::new();
+        for note in self.notes.values() {
+            let mut edits: Vec<(std::ops::Range<usize>, String)> = Vec::new();
+            let here = note.path == path;
+            if here {
+                let space = if gap == 0 { " " } else { "" };
+                edits.push((own.clone(), format!("{space}{new}")));
+            }
+            let local = note.parsed.local_links.iter().filter(|_| here);
+            let links = note
+                .parsed
+                .links
+                .iter()
+                .filter(|l| l.heading.is_some())
+                .filter(|l| self.resolve(&l.target, &note.path) == Some(path));
+            for link in links.chain(local) {
+                let Some(range) = heading_span(&note.text, link) else {
+                    continue;
+                };
+                // 見出しの中に書かれたリンクは、見出しごと置き換わる
+                if here && range.start < own.end && own.start < range.end {
+                    continue;
+                }
+                let raw = &note.text[range.clone()];
+                let text = heading_target(raw, link.kind, headings, index, new);
+                if text != raw {
+                    edits.push((range, text));
+                }
+            }
+            if edits.is_empty() {
+                continue;
+            }
+            edits.sort_by_key(|(r, _)| r.start);
+            let mut text = note.text.clone();
+            for (range, rep) in edits.into_iter().rev() {
+                text.replace_range(range, &rep);
+            }
+            out.push((note.path.clone(), text));
+        }
+        out
+    }
+
     /// `source` の本文を `target` の末尾に足し、`source` へのリンクを `target` に付け替える
     /// （ノートコンポーザーの「結合」）。`source` のファイルは消さないので、呼び出し側でゴミ箱へ移す。
     pub fn merge(&mut self, source: &str, target: &str) -> Result<Rewritten> {
@@ -1681,6 +1857,53 @@ mod tests {
         let versions = history::list(d.path(), "b.md");
         assert_eq!(versions.len(), 1);
         assert_eq!(versions[0].read().unwrap(), "new [[a]] more\n");
+    }
+
+    #[test]
+    fn renamed_headings_keep_links() {
+        let (d, mut v) = vault(&[
+            (
+                "n.md",
+                "---\nx: 1\n---\n## My Plan ##\n[[#my plan]] [t](#my-plan) [[#^id]]\n### 細目\n## 別 [[#My Plan]]\n## 細目\n",
+            ),
+            (
+                "a.md",
+                "[[n#My Plan]] ![[n#my plan#細目|x]] [m](n.md#My%20Plan) [s](n.md#my-plan \"t\") [p](<n.md#My Plan>)\n| [[n#My Plan\\|別名]] |\n[[n]] [[n#別 My Plan]] [[b#My Plan]]\n`[[n#My Plan]]`",
+            ),
+            ("b.md", "# My Plan\n[[#My Plan]]"),
+        ]);
+        let done = v.rename_heading("n.md", 3, " 計画: (案) | 1 ").unwrap();
+        assert_eq!(done.updated, ["n.md", "a.md"]);
+        let text = |v: &Vault, p: &str| v.note(p).unwrap().text.clone();
+        assert_eq!(
+            text(&v, "n.md"),
+            "---\nx: 1\n---\n## 計画: (案) | 1 ##\n[[#計画 (案) 1]] [t](#計画-案-1) [[#^id]]\n### 細目\n## 別 [[#計画 (案) 1]]\n## 細目\n"
+        );
+        assert_eq!(
+            text(&v, "a.md"),
+            "[[n#計画 (案) 1]] ![[n#計画 (案) 1#細目|x]] [m](n.md#計画%20%28案%29%201) [s](n.md#計画-案-1 \"t\") [p](<n.md#計画%20%28案%29%201>)\n| [[n#計画 (案) 1\\|別名]] |\n[[n]] [[n#別 My Plan]] [[b#My Plan]]\n`[[n#My Plan]]`"
+        );
+        assert_eq!(text(&v, "b.md"), "# My Plan\n[[#My Plan]]");
+        // 書き換えた後も、同じ見出しに届く
+        let n = v.note("n.md").unwrap();
+        for link in &v.note("a.md").unwrap().parsed.links[..5] {
+            let want = link.heading.as_deref().unwrap();
+            let want = want.split('#').next().unwrap();
+            assert_eq!(block::find_heading(&n.parsed.headings, want), Some(0));
+        }
+
+        // 2つ目の同じ名前の見出しは、リンクの先ではない
+        v.rename_heading("n.md", 7, "後ろ").unwrap();
+        assert!(text(&v, "a.md").contains("#細目|x"));
+        // ほかの見出しと同じ名前、空、見出しでない行は断る
+        for (line, name) in [(5, "後ろ"), (5, " # "), (4, "x")] {
+            assert!(
+                v.rename_heading("n.md", line, name).is_err(),
+                "{line} {name}"
+            );
+        }
+        // 書き換える前の内容は、履歴に残る
+        assert!(!history::list(d.path(), "a.md").is_empty());
     }
 
     #[test]
