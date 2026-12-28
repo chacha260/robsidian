@@ -17,8 +17,10 @@ on:
 permissions:
   contents: write
 
+# 同じコミットのものだけを順に走らせる。全体で1つにすると、macOS のマシン待ちの間、
+# 次のバージョンのリリースも始まらない
 concurrency:
-  group: release
+  group: release-${{ github.ref }}-${{ github.sha }}
   cancel-in-progress: false
 
 jobs:
@@ -95,31 +97,19 @@ jobs:
           cp target/release/robsidian target/release/rob README.md "$dir/"
           tar czf "$dir.tar.gz" "$dir"
 
-      - uses: actions/upload-artifact@v4
-        with:
-          name: ${{ matrix.name }}
-          path: |
-            robsidian-*.zip
-            robsidian-*.tar.gz
-          if-no-files-found: error
-
-  release:
-    needs: [plan, build]
-    runs-on: ubuntu-latest
-    env:
-      TAG: ${{ needs.plan.outputs.tag }}
-    steps:
-      - uses: actions/download-artifact@v4
-        with:
-          path: dist
-          merge-multiple: true
-      - name: Publish release
+      # ほかの OS のビルドを待たずに、できたものから公開する（macOS のマシンが空かないときに、
+      # Windows 版と Linux 版まで遅れないように）。リリースは最初に終わったジョブが作る
+      - name: Publish
+        shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" dist/* --clobber
-          else
-            gh release create "$TAG" dist/* --title "$TAG" --generate-notes --target "$GITHUB_SHA"
+          file=$(ls robsidian-"$TAG"-*.zip robsidian-"$TAG"-*.tar.gz 2>/dev/null || true)
+          [ -n "$file" ] || { echo "::error::配布するファイルがありません"; exit 1; }
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            # ほかのジョブが先に作っていたら失敗するが、足すことはできる
+            gh release create "$TAG" --title "$TAG" --generate-notes --target "$GITHUB_SHA" ||
+              gh release view "$TAG" >/dev/null
           fi
+          gh release upload "$TAG" "$file" --clobber
