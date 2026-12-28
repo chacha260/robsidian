@@ -880,10 +880,13 @@ pub struct App {
 
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>, vault_arg: Option<PathBuf>) -> Self {
-        let cfg = Config::load();
+        Self::with_config(&cc.egui_ctx, Config::load(), vault_arg)
+    }
+
+    fn with_config(ctx: &egui::Context, cfg: Config, vault_arg: Option<PathBuf>) -> Self {
         preview::set_features(&cfg.features);
         let font = fonts::install(
-            &cc.egui_ctx,
+            ctx,
             (!cfg.font_path.is_empty()).then(|| std::path::Path::new(&cfg.font_path)),
         );
         let mut app = Self {
@@ -964,7 +967,7 @@ impl App {
         let restore = vault_arg.as_ref().is_none_or(same);
         if let Some(path) = vault_arg.or_else(|| app.cfg.vault.clone()) {
             let (tabs, active) = (std::mem::take(&mut app.cfg.open_tabs), app.cfg.active_tab);
-            app.open_vault(path, &cc.egui_ctx);
+            app.open_vault(path, ctx);
             if restore {
                 for path in tabs {
                     app.open_note(&path, None);
@@ -8195,3 +8198,7 @@ mod composer_tests {
         assert_eq!(t.chars().count(), 22);
     }
 }
+
+#[cfg(test)]
+#[path = "app_tests.rs"]
+mod ui_tests;

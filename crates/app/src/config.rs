@@ -344,6 +344,10 @@ impl Default for Config {
 }
 
 fn config_path() -> Option<PathBuf> {
+    // テストで動かしたアプリが、使っている人の設定を書き換えないように
+    if cfg!(test) {
+        return None;
+    }
     Some(dirs::config_dir()?.join("robsidian").join("config.json"))
 }
 
