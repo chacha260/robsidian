@@ -92,11 +92,12 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
-          file=$(ls robsidian-"$TAG"-*.zip robsidian-"$TAG"-*.tar.gz 2>/dev/null || true)
-          [ -n "$file" ] || { echo "::error::配布するファイルがありません"; exit 1; }
+          shopt -s nullglob
+          files=(robsidian-"$TAG"-*.zip robsidian-"$TAG"-*-setup.exe robsidian-"$TAG"-*.tar.gz)
+          [ ${#files[@]} -gt 0 ] || { echo "::error::配布するファイルがありません"; exit 1; }
           if ! gh release view "$TAG" >/dev/null 2>&1; then
             # ほかのジョブが先に作っていたら失敗するが、足すことはできる
             gh release create "$TAG" --title "$TAG" --generate-notes --target "$GITHUB_SHA" ||
               gh release view "$TAG" >/dev/null
           fi
-          gh release upload "$TAG" "$file" --clobber
+          gh release upload "$TAG" "${files[@]}" --clobber
