@@ -4,6 +4,7 @@
 
 pub mod bases;
 pub mod canvas;
+pub mod encoding;
 pub mod formula;
 pub mod git;
 pub mod history;
@@ -25,4 +26,4 @@ pub mod vault;
 pub use parse::{Heading, Link, LinkKind, Parsed};
 pub use search::{LineHit, NoteHit};
 pub use task::Task;
-pub use vault::{Backlink, Mention, Note, Vault};
+pub use vault::{Backlink, Mention, Note, Rewritten, Vault};

@@ -112,6 +112,20 @@ pub fn snapshot_with(root: &Path, rel: &str, text: &str, limits: Limits) -> Resu
     Ok(())
 }
 
+/// UTF-8 に変換する前の、元のファイルの写しを残す（履歴の版は文字列なので、別のファイルにする）。
+/// `.robsidian/history/<ノートのパス>/<時刻>.orig`。履歴の件数や日数では消さない。
+pub fn keep_original(root: &Path, rel: &str, bytes: &[u8]) -> Result<PathBuf> {
+    let dir = dir_of(root, rel);
+    fs::create_dir_all(&dir)?;
+    let mut millis = now_millis();
+    while dir.join(format!("{millis}.orig")).exists() {
+        millis += 1;
+    }
+    let path = dir.join(format!("{millis}.orig"));
+    crate::vault::atomic_write(&path, bytes)?;
+    Ok(path)
+}
+
 fn prune(versions: &[Version], now: u64, limits: Limits) {
     let max_age = Duration::from_secs(limits.days * 24 * 3600).as_millis() as u64;
     for (i, v) in versions.iter().enumerate() {
