@@ -6,7 +6,7 @@ Obsidian互換のvaultを扱う、純Rust（egui）製のノートアプリ。
 
 - `crates/core` — vault索引・リンク解決・検索・リネーム・ローカル履歴（GUI非依存）
 - `crates/cli` — `rob` コマンド
-- `crates/app` — eguiのGUI（`robsidian`）
+- `crates/app` — eguiのGUI（`robsidian`）。状態と全体の配置は `src/app.rs`、画面の部分ごとの処理は `src/app/`
 - `docs/ROADMAP.md` — 機能追加案と実装方針。機能を実装したら該当項目を更新する
 
 ## ルール

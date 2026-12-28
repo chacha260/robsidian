@@ -3,6 +3,7 @@
 //! 描いた結果の見た目は見ない（`.claude/skills/gui-check`）。ここで見るのは、キーを押した後の本文・
 //! タブ・ファイルの中身。
 
+use super::panels::plain_term;
 use super::*;
 use crate::commands::{CTRL, CTRL_SHIFT};
 use egui_kittest::{kittest::Queryable, Harness};
