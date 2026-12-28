@@ -512,6 +512,44 @@ fn replacing_in_all_notes_and_back() {
 }
 
 #[test]
+fn shortcuts_can_be_changed() {
+    let mut ui = Ui::with(&[("a.md", "x")], |c| {
+        c.shortcuts
+            .insert("ToggleRight".into(), "Ctrl+Shift+S".into());
+        c.shortcuts.insert("ToggleGraph".into(), String::new());
+    });
+    ui.end("a.md");
+    let right = ui.app().cfg.show_right;
+    ui.key(CTRL, Key::J);
+    assert_eq!(ui.app().cfg.show_right, right);
+    // 保存（Ctrl+S）より先に、修飾キーの多いほうに当たる
+    ui.key(CTRL_SHIFT, Key::S);
+    assert_eq!(ui.app().cfg.show_right, !right);
+    ui.key(CTRL, Key::G);
+    assert!(!ui.app().show_graph);
+
+    // 設定の画面で割り当てる。待っている間のキーは、その操作にならない
+    ui.key(CTRL, Key::Comma);
+    let wait = |ui: &mut Ui| {
+        let view = ui.app().settings.as_mut().expect("open");
+        view.shortcuts.wait_for(Command::ToggleGraph);
+        ui.frames(1);
+    };
+    wait(&mut ui);
+    ui.key(CTRL, Key::Z);
+    ui.key(CTRL_SHIFT, Key::K);
+    assert_eq!(ui.app().cfg.shortcuts["ToggleGraph"], "Ctrl+Shift+K");
+    // Esc は、待つのをやめるだけ（画面は閉じない）
+    wait(&mut ui);
+    ui.keys(&[Key::Escape]);
+    assert!(ui.app().settings.is_some());
+    ui.keys(&[Key::Escape]);
+    assert!(ui.app().settings.is_none());
+    ui.key(CTRL_SHIFT, Key::K);
+    assert!(ui.app().show_graph);
+}
+
+#[test]
 fn plain_search_terms() {
     assert_eq!(plain_term("rust"), "rust");
     assert_eq!(plain_term("\"a b\""), "a b");

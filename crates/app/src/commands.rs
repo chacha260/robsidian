@@ -79,6 +79,11 @@ const NAV: Modifiers = if cfg!(target_os = "macos") {
 };
 
 impl Command {
+    /// 設定に残す、変わらない名前（`Table.RowAbove`）。`shortcut_ids.txt` で固定している
+    pub fn id(self) -> String {
+        format!("{self:?}").replace('(', ".").replace(')', "")
+    }
+
     /// コマンドパレットで英語でも検索できるようにするための語（小文字、空白区切り）。
     pub fn keywords(self) -> &'static str {
         match self {

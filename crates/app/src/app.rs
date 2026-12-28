@@ -22,9 +22,7 @@ use crate::vim::{self, Vim};
 use crate::workspace::{self, Workspace};
 use chrono::Datelike as _;
 use eframe::egui::text::{CCursor, CCursorRange};
-use eframe::egui::{
-    self, Align, Align2, Key, KeyboardShortcut, Layout, Modifiers, RichText, ScrollArea, TextEdit,
-};
+use eframe::egui::{self, Align, Align2, Key, Layout, Modifiers, RichText, ScrollArea, TextEdit};
 use egui_commonmark::{CommonMarkCache, CommonMarkViewer};
 use notify::Watcher as _;
 use robsidian_core::table::{self, Op};
@@ -582,6 +580,8 @@ pub struct App {
     /// 使っていない添付ファイルの一覧
     unused: Option<UnusedView>,
     replace_all: Option<ReplaceView>,
+    /// コマンドのキー（`cfg.shortcuts` を反映したもの）
+    keys: crate::shortcuts::Keys,
     /// 閉じたタブ（新しいものが後ろ）
     closed: Vec<ClosedTab>,
     /// OS から落とされて、まだ行き先の決まっていないファイル
@@ -682,6 +682,7 @@ impl App {
     }
 
     fn with_config(ctx: &egui::Context, cfg: Config, vault_arg: Option<PathBuf>) -> Self {
+        let keys = crate::shortcuts::Keys::new(&cfg.shortcuts);
         preview::set_features(&cfg.features);
         let font = fonts::install(
             ctx,
@@ -708,6 +709,7 @@ impl App {
             tag_tree: None,
             unused: None,
             replace_all: None,
+            keys,
             closed: Vec::new(),
             dropped: None,
             landing: Vec::new(),
@@ -1251,6 +1253,8 @@ impl App {
         use crate::ribbon::{button, Icon};
         let f = self.cfg.features;
         let recording = self.recorder.is_some();
+        let keys = &self.keys;
+        let tip = |text: &str, cmd| keys.tip(text, cmd);
         let size = 30.0;
         ui.add_space(6.0);
         ui.vertical_centered(|ui| {
@@ -1259,13 +1263,13 @@ impl App {
                 (
                     f.quick_switcher,
                     Icon::QuickSwitch,
-                    "ノートを開く（クイックスイッチャー） Ctrl+P",
+                    &tip("ノートを開く（クイックスイッチャー）", Command::QuickSwitch),
                     Some(Action::Run(Command::QuickSwitch)),
                 ),
                 (
                     f.graph,
                     Icon::Graph,
-                    "グラフビュー Ctrl+G",
+                    &tip("グラフビュー", Command::ToggleGraph),
                     Some(Action::Run(Command::ToggleGraph)),
                 ),
                 (
@@ -1277,7 +1281,7 @@ impl App {
                 (
                     f.daily_notes,
                     Icon::Daily,
-                    "今日のデイリーノート Ctrl+D",
+                    &tip("今日のデイリーノート", Command::Daily),
                     Some(Action::Run(Command::Daily)),
                 ),
                 (
@@ -1289,7 +1293,7 @@ impl App {
                 (
                     f.command_palette,
                     Icon::Palette,
-                    "コマンドパレット Ctrl+Shift+P",
+                    &tip("コマンドパレット", Command::Palette),
                     Some(Action::Run(Command::Palette)),
                 ),
                 (
@@ -3337,13 +3341,16 @@ impl App {
                     }
                     if ui
                         .small_button("↓")
-                        .on_hover_text("次 (Enter / F3)")
+                        .on_hover_text(match self.keys.text(Command::FindNext) {
+                            Some(k) => format!("次（Enter / {k}）"),
+                            None => "次（Enter）".into(),
+                        })
                         .clicked()
                     {
                         step = Some(true);
                     }
                     ui.toggle_value(&mut bar.show_replace, "置換")
-                        .on_hover_text("Ctrl+H");
+                        .on_hover_text(self.keys.tip("置換の欄を出す", Command::Replace));
                     if ui.small_button("×").on_hover_text("閉じる (Esc)").clicked() {
                         close = true;
                     }
@@ -3401,6 +3408,16 @@ impl App {
         let note = self.tabs.get(self.active).map(|t| t.path.as_str());
         let before = self.cfg.history_limits();
         let features_before = self.cfg.features;
+        // 組み込みでないコマンドのキー（重なりを知らせるため）
+        let other_keys = &mut view.shortcuts.others;
+        other_keys.clear();
+        for (cmd, key) in self.user_cmds.list.iter().zip(&self.user_cmds.keys) {
+            other_keys.extend(key.map(|k| (k, format!("ユーザーコマンド「{}」", cmd.name))));
+        }
+        for &(pi, ci, key) in &self.plugins.keys {
+            let m = &self.plugins.list[pi].manifest;
+            other_keys.push((key, format!("{}「{}」", m.name, m.command[ci].name)));
+        }
         let out = view.show(
             ctx,
             &mut self.cfg,
@@ -3409,6 +3426,9 @@ impl App {
             self.font_in_use.as_deref(),
             &self.plugins,
         );
+        if out.keys {
+            self.keys = crate::shortcuts::Keys::new(&self.cfg.shortcuts);
+        }
         if let Some(id) = &out.trust_plugin {
             self.plugin_trust = Some((id.clone(), None));
         }
@@ -3750,7 +3770,7 @@ impl App {
                 && !pinned
                 && ui
                     .small_button("×")
-                    .on_hover_text("閉じる (Ctrl+W)")
+                    .on_hover_text(self.keys.tip("閉じる", Command::CloseTab))
                     .clicked()
             {
                 actions.push(Action::CloseIn(pane, i));
@@ -4301,18 +4321,18 @@ impl App {
                     actions.push(Action::RunUser(i));
                 }
             }
-            for &(cmd, _, shortcut) in COMMANDS {
+            for (cmd, key) in self.keys.iter() {
                 if !cmd.enabled(&self.cfg.features) {
                     continue;
                 }
                 // Ctrl+D（半画面移動）と Ctrl+O（ジャンプリスト）はエディタに渡す
-                if vim_normal && matches!(cmd, Command::Daily | Command::OpenVault) {
+                let vim_key = key.modifiers == Modifiers::COMMAND
+                    && matches!(key.logical_key, Key::D | Key::O);
+                if vim_normal && vim_key {
                     continue;
                 }
-                if let Some((mods, key)) = shortcut {
-                    if input.consume_shortcut(&KeyboardShortcut::new(mods, key)) {
-                        actions.push(Action::Run(cmd));
-                    }
+                if input.consume_shortcut(&key) {
+                    actions.push(Action::Run(cmd));
                 }
             }
         });
@@ -4553,7 +4573,7 @@ impl App {
                 ui.horizontal(|ui| {
                     if ui
                         .button("＋ノート")
-                        .on_hover_text("新規ノート (Ctrl+N)")
+                        .on_hover_text(self.keys.tip("新規ノート", Command::NewNote))
                         .clicked()
                     {
                         actions.push(Action::Run(Command::NewNote));
@@ -4568,7 +4588,7 @@ impl App {
                     if self.cfg.features.daily_notes
                         && ui
                             .button("今日")
-                            .on_hover_text("デイリーノート (Ctrl+D)")
+                            .on_hover_text(self.keys.tip("デイリーノート", Command::Daily))
                             .clicked()
                     {
                         actions.push(Action::Run(Command::Daily));
@@ -5271,7 +5291,7 @@ impl App {
                     }
                 })
                 .response
-                .on_hover_text("表示モード（Ctrl+E で順に切り替え）");
+                .on_hover_text(self.keys.tip("表示モードを順に切り替える", Command::ToggleView));
             self.cfg.view_mode = mode;
             let split = self.panes.is_split();
             ui.menu_button("ペイン分割", |ui| {
@@ -5293,7 +5313,7 @@ impl App {
             if self.cfg.features.graph
                 && ui
                     .selectable_label(self.show_graph, "グラフ")
-                    .on_hover_text("グラフビュー (Ctrl+G)")
+                    .on_hover_text(self.keys.tip("グラフビュー", Command::ToggleGraph))
                     .clicked()
             {
                 self.show_graph = !self.show_graph;
@@ -5320,7 +5340,7 @@ impl App {
                     24.0,
                     self.cfg.show_right.then_some(on),
                 )
-                .on_hover_text("右サイドバーの表示切替 (Ctrl+J)")
+                .on_hover_text(self.keys.tip("右サイドバーの表示切替", Command::ToggleRight))
                 .clicked()
                 {
                     self.cfg.show_right = !self.cfg.show_right;
@@ -5403,11 +5423,17 @@ impl App {
             ui.vertical_centered(|ui| {
                 ui.heading("ノートが開かれていません");
                 ui.add_space(8.0);
-                ui.weak("Ctrl+P  ノートを開く / 作る");
-                ui.weak("Ctrl+N  新規ノート");
-                ui.weak("Ctrl+D  今日のデイリーノート");
-                ui.weak("Ctrl+Shift+F  全文検索");
-                ui.weak("Ctrl+Shift+P  コマンドパレット");
+                for (cmd, text) in [
+                    (Command::QuickSwitch, "ノートを開く / 作る"),
+                    (Command::NewNote, "新規ノート"),
+                    (Command::Daily, "今日のデイリーノート"),
+                    (Command::SearchAll, "全文検索"),
+                    (Command::Palette, "コマンドパレット"),
+                ] {
+                    if let Some(key) = self.keys.text(cmd) {
+                        ui.weak(format!("{key}  {text}"));
+                    }
+                }
             });
             return;
         }
@@ -7421,13 +7447,11 @@ impl App {
                                 PaletteItem::Create(name) => ui
                                     .selectable_label(selected, format!("＋ 「{name}」を新規作成")),
                                 PaletteItem::Cmd(ci) => {
-                                    let (_, label, shortcut) = COMMANDS[*ci];
+                                    let label = COMMANDS[*ci].1;
                                     ui.horizontal(|ui| {
                                         let r = ui.selectable_label(selected, label);
-                                        if let Some((mods, key)) = shortcut {
-                                            ui.weak(ui.ctx().format_shortcut(
-                                                &KeyboardShortcut::new(mods, key),
-                                            ));
+                                        if let Some(k) = self.keys.at(*ci) {
+                                            ui.weak(external::key_name(k));
                                         }
                                         r
                                     })
@@ -7445,7 +7469,7 @@ impl App {
                                     ui.horizontal(|ui| {
                                         let r = ui.selectable_label(selected, &cmd.name);
                                         if let Some(k) = key {
-                                            ui.weak(ui.ctx().format_shortcut(&k));
+                                            ui.weak(external::key_name(k));
                                         }
                                         ui.weak(format!("プラグイン「{}」", plugin.manifest.name));
                                         r
@@ -7458,7 +7482,7 @@ impl App {
                                     ui.horizontal(|ui| {
                                         let r = ui.selectable_label(selected, &cmd.name);
                                         if let Some(k) = key {
-                                            ui.weak(ui.ctx().format_shortcut(&k));
+                                            ui.weak(external::key_name(k));
                                         }
                                         ui.weak("ユーザーコマンド");
                                         r

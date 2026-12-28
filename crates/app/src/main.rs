@@ -29,6 +29,7 @@ mod recorder;
 mod replace_view;
 mod ribbon;
 mod settings;
+mod shortcuts;
 mod sidebar;
 mod theme;
 mod unused_view;

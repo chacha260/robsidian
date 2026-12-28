@@ -10,6 +10,8 @@ pub struct Outcome {
     pub close: bool,
     /// フォントの指定を変えた（再読み込みが必要）
     pub font: bool,
+    /// ショートカットを変えた
+    pub keys: bool,
     /// このプラグインの許可を求める
     pub trust_plugin: Option<String>,
 }
@@ -19,6 +21,7 @@ pub struct SettingsView {
     font_input: String,
     /// プラグインの一覧（catalog.json）を探す欄
     catalog: CatalogState,
+    pub shortcuts: crate::shortcuts::Editor,
 }
 
 /// プラグインの一覧を探す欄の状態。読み込みと導入は別スレッドで行う
@@ -44,6 +47,7 @@ impl SettingsView {
         Self {
             font_input: cfg.font_path.clone(),
             catalog: CatalogState::default(),
+            shortcuts: Default::default(),
         }
     }
 
@@ -56,7 +60,10 @@ impl SettingsView {
         font_in_use: Option<&str>,
         plugins: &crate::plugins::Plugins,
     ) -> Outcome {
-        let mut out = Outcome::default();
+        let mut out = Outcome {
+            keys: self.shortcuts.capture(ctx, &mut cfg.shortcuts),
+            ..Default::default()
+        };
         let modal = egui::Modal::new(egui::Id::unique("settings")).show(ctx, |ui| {
             ui.set_width(560.0);
             ui.heading("設定");
@@ -158,6 +165,19 @@ impl SettingsView {
                         ui.label("自動保存までの時間");
                         ui.add(Slider::new(&mut cfg.autosave_secs, 0.3..=10.0).suffix(" 秒"));
                     });
+
+                    section(ui, "ショートカット");
+                    ui.weak("キーの欄を押してから、使いたいキーを押します");
+                    egui::CollapsingHeader::new("コマンドごとのキー")
+                        .id_salt("shortcuts")
+                        .show(ui, |ui| {
+                            let features = cfg.features;
+                            out.keys |= self.shortcuts.show(
+                                ui,
+                                &mut cfg.shortcuts,
+                                &features,
+                            );
+                        });
 
                     section(ui, "git");
                     ui.weak("vault が git のリポジトリの中にあるときに使います。0 なら自動ではしません");
