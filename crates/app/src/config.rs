@@ -90,6 +90,8 @@ pub struct Config {
     pub readable_width: bool,
     /// マウスホイールのスクロールをなめらかにする（少し遅れて動く）。オフなら回した瞬間に動く
     pub smooth_scroll: bool,
+    /// 左サイドバー（ファイル一覧の下）にカレンダーを出す
+    pub show_calendar: bool,
     /// ファイル一覧の並び順
     pub file_sort: FileSort,
     /// ノートを切り替えたら、ファイル一覧でその場所まで開く
@@ -359,6 +361,7 @@ impl Default for Config {
             font_path: String::new(),
             readable_width: true,
             smooth_scroll: false,
+            show_calendar: false,
             file_sort: FileSort::default(),
             reveal_active: true,
             max_width: 760.0,

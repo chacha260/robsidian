@@ -14,8 +14,10 @@ use crate::math_view;
 use crate::preview;
 use crate::props_ui::PropsPanel;
 use crate::settings::SettingsView;
+use crate::sidebar;
 use crate::vim::{self, Vim};
 use crate::workspace::{self, Workspace};
+use chrono::Datelike as _;
 use eframe::egui::text::{CCursor, CCursorRange};
 use eframe::egui::{
     self, Align, Align2, Key, KeyboardShortcut, Layout, Modifiers, RichText, ScrollArea, TextEdit,
@@ -26,7 +28,7 @@ use robsidian_core::table::{self, Op};
 use robsidian_core::usercmd::{self, Input, Output, UserCommand};
 use robsidian_core::vault::{file_name, is_note_path, parent_dir};
 use robsidian_core::{block, parse, search, Heading, Mention, NoteHit, Vault};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
@@ -399,6 +401,8 @@ enum Action {
         target: String,
         from: String,
     },
+    /// カレンダーの日を押した
+    Daily(chrono::NaiveDate),
     /// ペインの、そのノートのほかのタブを閉じる
     CloseOthers(usize, String),
     /// タブを固定する / 固定を外す
@@ -508,6 +512,16 @@ enum Dialog {
     SaveLayout {
         name: String,
     },
+    /// タグ `old` を改名する
+    RenameTag {
+        old: String,
+        new: String,
+    },
+    /// その日のデイリーノートを作る
+    CreateDaily {
+        date: chrono::NaiveDate,
+        path: String,
+    },
     /// 見出し `old`（`line` 行目）を改名し、リンクを追従させる
     RenameHeading {
         path: String,
@@ -574,6 +588,30 @@ struct Tab {
     plugin_edit: Option<u64>,
     /// 折りたたんだ見出し
     folds: Folds,
+}
+
+/// 日 → その日のデイリーノートのパスと、カレンダーの印
+type CalendarMarks = BTreeMap<chrono::NaiveDate, (String, sidebar::Mark)>;
+
+/// `month`（1日）の月の、デイリーノートと、期日のあるタスク
+fn calendar_marks(vault: &Vault, month: chrono::NaiveDate) -> CalendarMarks {
+    let daily = vault.daily_paths();
+    let mut out: CalendarMarks = month
+        .iter_days()
+        .take_while(|d| d.month() == month.month())
+        .map(|day| {
+            let path = daily(day);
+            let note = vault.note(&path).is_some();
+            (day, (path, sidebar::Mark { note, tasks: 0 }))
+        })
+        .collect();
+    let tasks = vault.notes().flat_map(|n| &n.parsed.tasks);
+    for due in tasks.filter(|t| !t.done()).filter_map(|t| t.due) {
+        if let Some((_, mark)) = out.get_mut(&due) {
+            mark.tasks += 1;
+        }
+    }
+    out
 }
 
 /// 開き直すために覚えておく、閉じたタブ
@@ -882,6 +920,10 @@ pub struct App {
     search_errors: Vec<String>,
     focus_search: bool,
     files: tree::FileList,
+    /// カレンダーで見ている月（1日）と、その月の印（日 → デイリーノートのパスと印）
+    calendar_month: chrono::NaiveDate,
+    calendar_marks: Option<((u64, chrono::NaiveDate), CalendarMarks)>,
+    tag_tree: Option<(u64, Vec<sidebar::TagNode>)>,
     /// 閉じたタブ（新しいものが後ろ）
     closed: Vec<ClosedTab>,
     /// OS から落とされて、まだ行き先の決まっていないファイル
@@ -1000,6 +1042,12 @@ impl App {
             search_errors: Vec::new(),
             focus_search: false,
             files: tree::FileList::default(),
+            calendar_month: chrono::Local::now()
+                .date_naive()
+                .with_day(1)
+                .unwrap_or_default(),
+            calendar_marks: None,
+            tag_tree: None,
             closed: Vec::new(),
             dropped: None,
             landing: Vec::new(),
@@ -2004,17 +2052,7 @@ impl App {
                     template: None,
                 });
             }
-            Command::Daily => {
-                if let Some(vault) = self.vault.as_mut() {
-                    match vault.daily() {
-                        Ok(path) => {
-                            self.generation += 1;
-                            self.open_note(&path, None);
-                        }
-                        Err(e) => self.toast(format!("デイリーノートを作成できません: {e:#}")),
-                    }
-                }
-            }
+            Command::Daily => self.open_daily(chrono::Local::now().date_naive()),
             Command::Save => self.save_all(),
             Command::CloseTab => self.close_in(self.panes.focused, self.active),
             Command::CloseOthers => {
@@ -4130,6 +4168,41 @@ impl App {
     }
 
     /// そのペインのタブを閉じる。同じノートをほかのペインにも出していれば、このペインから除くだけ
+    /// その日のデイリーノートを（無ければ作って）開く
+    fn open_daily(&mut self, date: chrono::NaiveDate) {
+        let Some(vault) = self.vault.as_mut() else {
+            return;
+        };
+        match vault.daily_on(date) {
+            Ok(path) => {
+                self.generation += 1;
+                self.open_note(&path, None);
+            }
+            Err(e) => self.toast(format!("デイリーノートを作成できません: {e:#}")),
+        }
+    }
+
+    /// vault 全体でタグを改名する（子タグも）
+    fn rename_tag(&mut self, old: &str, new: &str) {
+        self.save_all();
+        let Some(vault) = self.vault.as_mut() else {
+            return;
+        };
+        match vault.rename_tag(old, new) {
+            Ok(done) => {
+                self.generation += 1;
+                self.sync_tabs();
+                let mut msg = vec![format!(
+                    "{}件のノートのタグを変えました",
+                    done.updated.len()
+                )];
+                msg.extend(skipped_message(&done.skipped));
+                self.toast(msg.join("\n"));
+            }
+            Err(e) => self.toast(format!("タグを改名できません: {e:#}")),
+        }
+    }
+
     /// 固定したタブは閉じない
     fn refuse_pinned(&mut self, path: &str) -> bool {
         let pinned = self.panes.pinned.contains(path);
@@ -4288,6 +4361,16 @@ impl App {
                     self.panes.focused = pane;
                     self.show_graph = false;
                     self.completion = None;
+                }
+            }
+            Action::Daily(date) => {
+                let missing = self.vault.as_ref().and_then(|v| {
+                    let path = v.daily_path(date);
+                    (!v.abs(&path).exists()).then_some(path)
+                });
+                match missing {
+                    Some(path) => self.dialog = Some(Dialog::CreateDaily { date, path }),
+                    None => self.open_daily(date),
                 }
             }
             Action::CloseIn(pane, i) => self.close_in(pane, i),
@@ -4728,6 +4811,44 @@ impl App {
                     .on_hover_text("ファイルの並び順");
                 });
                 ui.add_space(2.0);
+                if self.cfg.features.daily_notes {
+                    egui::Panel::bottom("calendar").show(ui, |ui| {
+                        ui.add_space(2.0);
+                        let arrow = if self.cfg.show_calendar { "⏷" } else { "⏵" };
+                        let title = RichText::new(format!("{arrow} カレンダー"));
+                        if ui.selectable_label(false, title).clicked() {
+                            self.cfg.show_calendar = !self.cfg.show_calendar;
+                            self.cfg.save();
+                        }
+                        if !self.cfg.show_calendar {
+                            return;
+                        }
+                        let key = (self.generation, self.calendar_month);
+                        if self.calendar_marks.as_ref().is_none_or(|(k, _)| *k != key) {
+                            self.calendar_marks =
+                                Some((key, calendar_marks(vault, self.calendar_month)));
+                        }
+                        let marks = self.calendar_marks.as_ref().map(|(_, m)| m);
+                        // デイリーノートを開いていれば、その日を選んだ見た目にする
+                        let open = marks.and_then(|m| {
+                            let day = m
+                                .iter()
+                                .find(|(_, (path, _))| active == Some(path.as_str()));
+                            day.map(|(date, _)| *date)
+                        });
+                        let colors = editor::Colors::new(ui.visuals().dark_mode);
+                        let month = &mut self.calendar_month;
+                        let mark = |date| {
+                            marks
+                                .and_then(|m| m.get(&date))
+                                .map_or_else(Default::default, |(_, mark)| *mark)
+                        };
+                        if let Some(date) = sidebar::calendar(ui, month, open, &colors, mark) {
+                            actions.push(Action::Daily(date));
+                        }
+                        ui.add_space(4.0);
+                    });
+                }
                 self.files.show(
                     ui,
                     vault,
@@ -4979,18 +5100,27 @@ impl App {
             }
             LeftTab::Tags => {
                 ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-                    let tags = vault.tags();
-                    if tags.is_empty() {
+                    if self
+                        .tag_tree
+                        .as_ref()
+                        .is_none_or(|(g, _)| *g != self.generation)
+                    {
+                        let tree = sidebar::tag_tree(&vault.tags());
+                        self.tag_tree = Some((self.generation, tree));
+                    }
+                    let tree = self.tag_tree.as_ref().map_or(&[][..], |(_, t)| t);
+                    if tree.is_empty() {
                         ui.weak("タグはまだありません");
                     }
-                    for (tag, notes) in tags {
-                        if ui
-                            .selectable_label(false, format!("#{tag}  ({})", notes.len()))
-                            .clicked()
-                        {
-                            actions.push(Action::Search(format!("tag:{tag}")));
-                        }
-                    }
+                    let mut event = None;
+                    sidebar::tag_tree_ui(ui, tree, &mut event);
+                    actions.extend(event.map(|e| match e {
+                        sidebar::TagEvent::Search(tag) => Action::Search(format!("tag:{tag}")),
+                        sidebar::TagEvent::Rename(old) => Action::Dialog(Dialog::RenameTag {
+                            new: old.clone(),
+                            old,
+                        }),
+                    }));
                 });
             }
         }
@@ -7968,6 +8098,19 @@ impl App {
                         "元: {path}  ・このノートへのリンクは自動で書き換えます"
                     ));
                 }
+                Dialog::RenameTag { old, new } => {
+                    input(ui, "タグを改名", "新しい名前（`#` は要りません）", new);
+                    ui.weak(format!(
+                        "元: #{old}  ・vault 全体の本文とプロパティのタグを、子タグも含めて書き換えます"
+                    ));
+                }
+                Dialog::CreateDaily { date, path } => {
+                    ui.heading("デイリーノートを作る");
+                    ui.add_space(6.0);
+                    let day = date.format("%Y年%-m月%-d日");
+                    ui.label(format!("{day} のデイリーノートはまだありません。作りますか？"));
+                    ui.weak(path.as_str());
+                }
                 Dialog::RenameHeading { old, new, .. } => {
                     input(ui, "見出しを改名", "新しい見出し", new);
                     ui.weak(format!(
@@ -8118,6 +8261,10 @@ impl App {
             Some(Dialog::Rename { path, new }) if !new.trim().is_empty() => {
                 self.rename(&path, &new)
             }
+            Some(Dialog::RenameTag { old, new }) if new.trim() != old => {
+                self.rename_tag(&old, &new)
+            }
+            Some(Dialog::CreateDaily { date, .. }) => self.open_daily(date),
             Some(Dialog::RenameHeading {
                 path,
                 line,

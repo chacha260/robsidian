@@ -1735,36 +1735,70 @@ impl Vault {
 
     /// テンプレートを展開した本文。`title` は作るノートの名前。
     pub fn render_template(&self, template: &str, title: &str) -> Option<String> {
+        self.render_template_at(template, title, &chrono::Local::now())
+    }
+
+    fn render_template_at(
+        &self,
+        template: &str,
+        title: &str,
+        time: &chrono::DateTime<chrono::Local>,
+    ) -> Option<String> {
         let text = &self.notes.get(template)?.text;
-        Some(template::render(text, title, &chrono::Local::now()))
+        Some(template::render(text, title, time))
     }
 
     /// 指定日のデイリーノートのパス。Obsidianの設定
     /// （`.obsidian/daily-notes.json` の folder / format）があればそれに従う。
     pub fn daily_path(&self, date: chrono::NaiveDate) -> String {
+        self.daily_paths()(date)
+    }
+
+    /// 日付からデイリーノートのパスを作る関数（設定を読むのは1回だけ。何日ぶんも調べるときに使う）
+    pub fn daily_paths(&self) -> impl Fn(chrono::NaiveDate) -> String {
         let format = self
             .obsidian_setting("daily-notes.json", "format")
             .unwrap_or_else(|| "YYYY-MM-DD".to_string());
-        let name = template::format_moment(&date.and_time(chrono::NaiveTime::MIN), &format);
-        match self.obsidian_setting("daily-notes.json", "folder") {
-            Some(folder) => format!("{folder}/{name}.md"),
-            None => format!("{name}.md"),
+        let folder = self.obsidian_setting("daily-notes.json", "folder");
+        move |date| {
+            let name = template::format_moment(&date.and_time(chrono::NaiveTime::MIN), &format);
+            match &folder {
+                Some(folder) => format!("{folder}/{name}.md"),
+                None => format!("{name}.md"),
+            }
         }
     }
 
     /// 今日のデイリーノートを（無ければ作って）返す。作るときは、Obsidianの設定で
     /// 指定されたテンプレート（`.obsidian/daily-notes.json` の template）を展開する。
     pub fn daily(&mut self) -> Result<String> {
-        let rel = self.daily_path(chrono::Local::now().date_naive());
+        self.daily_on(chrono::Local::now().date_naive())
+    }
+
+    /// 指定日のデイリーノートを（無ければ作って）返す。テンプレートの日付は、その日になる
+    pub fn daily_on(&mut self, date: chrono::NaiveDate) -> Result<String> {
+        let rel = self.daily_path(date);
         if !self.notes.contains_key(&rel) {
             if self.abs(&rel).exists() {
                 self.reload(&rel);
             } else {
                 let title = strip_note_ext(file_name(&rel)).to_string();
+                let now = chrono::Local::now();
+                // 夏時間でその時刻が無い日は、今の日時で代える
+                let time = date
+                    .and_time(now.time())
+                    .and_local_timezone(chrono::Local)
+                    .earliest()
+                    .unwrap_or(now);
                 let body = self
                     .obsidian_setting("daily-notes.json", "template")
-                    .and_then(|t| self.find_template(&t).map(str::to_string))
-                    .and_then(|t| self.render_template(&t, &title))
+                    .and_then(|t| {
+                        // テンプレートのフォルダの外にあるノートも指定できる（Obsidian と同じ）
+                        let path = format!("{}.md", strip_note_ext(&t));
+                        let found = self.note(&path).map(|n| n.path.as_str());
+                        found.or_else(|| self.find_template(&t)).map(str::to_string)
+                    })
+                    .and_then(|t| self.render_template_at(&t, &title, &time))
                     .unwrap_or_default();
                 self.write_note(&rel, &body)?;
             }

@@ -426,6 +426,57 @@ fn renaming_a_heading_updates_links() {
     assert_eq!(app.tabs[0].text, "[[a#新しい]]");
 }
 
+#[test]
+fn calendar_opens_and_creates_daily_notes() {
+    let day = |d| chrono::NaiveDate::from_ymd_opt(2026, 3, d).unwrap();
+    let mut ui = Ui::with(
+        &[
+            (
+                ".obsidian/daily-notes.json",
+                r#"{"folder":"日誌","template":"型"}"#,
+            ),
+            ("型.md", "# {{date}}"),
+            (
+                "日誌/2026-03-02.md",
+                "- [ ] a 📅 2026-03-05\n- [ ] b 📅 2026-03-05\n- [x] c 📅 2026-03-06",
+            ),
+        ],
+        |c| c.show_calendar = true,
+    );
+    ui.app().calendar_month = day(1);
+    ui.frames(2);
+    let app = ui.app();
+    let marks = &app.calendar_marks.as_ref().unwrap().1;
+    let mark = |d| (marks[&day(d)].1.note, marks[&day(d)].1.tasks);
+    assert_eq!(
+        (mark(2), mark(5), mark(6)),
+        ((true, 0), (false, 2), (false, 0))
+    );
+    let ctx = ui.h.ctx.clone();
+    ui.app().apply(Action::Daily(day(2)), &ctx);
+    assert_eq!(ui.paths(), ["日誌/2026-03-02.md"]);
+    // 無い日は、確かめてから作る。テンプレートの日付は、その日になる
+    ui.app().apply(Action::Daily(day(9)), &ctx);
+    assert_eq!(ui.paths().len(), 1);
+    ui.frames(2);
+    ui.keys(&[Key::Enter]);
+    assert_eq!(ui.text(), "# 2026-03-09");
+}
+
+#[test]
+fn renaming_a_tag_changes_open_notes() {
+    let mut ui = Ui::new(&[
+        ("a.md", "#仕事 "),
+        ("b.md", "---\ntags: [仕事/会議]\n---\n"),
+    ]);
+    ui.end("a.md");
+    ui.typing("後");
+    ui.app().rename_tag("仕事", "業務");
+    ui.frames(2);
+    assert_eq!(ui.text(), "#業務 後");
+    assert!(ui.saved("b.md").contains("業務/会議"));
+}
+
 /// ファイル一覧の操作
 mod files {
     use super::*;

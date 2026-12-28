@@ -26,6 +26,7 @@ mod props_ui;
 mod recorder;
 mod ribbon;
 mod settings;
+mod sidebar;
 mod theme;
 mod vim;
 mod wheel;
