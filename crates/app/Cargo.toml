@@ -30,6 +30,10 @@ skrifa = { version = "0.44", default-features = false, features = ["std"] }
 cpal = "0.18.2"
 hound = "3.5.1"
 
+[build-dependencies]
+# Windows の実行ファイルに、アイコンと版の情報を付ける
+winresource = { version = "0.1", default-features = false }
+
 [dev-dependencies]
 tempfile = "3"
 # 画面を出さずにアプリを動かすテスト（src/app_tests.rs）

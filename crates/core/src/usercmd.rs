@@ -142,26 +142,16 @@ impl Finished {
     }
 }
 
-/// 起動するコマンドを、自分のプロセスグループで動かすか（`run_in_own_group`）
-static OWN_GROUP: AtomicBool = AtomicBool::new(false);
-
-/// これから起動するコマンドを、それぞれ自分のプロセスグループで動かす（Unix）。止めるときに、コマンドから
-/// 起動したプロセスもまとめて止められる。アプリが起動したときに呼ぶ。
-/// CLI では呼ばない（端末の Ctrl+C がコマンドに届かなくなり、`rob` だけが終わってコマンドが残るため）
-pub fn run_in_own_group() {
-    OWN_GROUP.store(true, Ordering::Relaxed);
-}
-
 pub(crate) fn shell(run: &str) -> Command {
     if cfg!(windows) {
-        let mut c = Command::new("cmd");
+        let mut c = crate::proc::background("cmd");
         c.arg("/C").arg(run);
         c
     } else {
         let mut c = Command::new("sh");
         c.arg("-c").arg(run);
         #[cfg(unix)]
-        if OWN_GROUP.load(Ordering::Relaxed) {
+        if crate::proc::is_gui() {
             std::os::unix::process::CommandExt::process_group(&mut c, 0);
         }
         c
@@ -181,7 +171,7 @@ pub(crate) fn kill_tree(child: &mut std::process::Child) {
     }
     #[cfg(windows)]
     {
-        let _ = Command::new("taskkill")
+        let _ = crate::proc::background("taskkill")
             .args(["/T", "/F", "/PID", &child.id().to_string()])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -387,7 +377,7 @@ run = "date"
     #[cfg(unix)]
     #[test]
     fn stops_at_the_limit_or_when_cancelled() {
-        run_in_own_group();
+        crate::proc::for_gui();
         let dir = tempfile::tempdir().unwrap();
         let slow = UserCommand {
             name: "遅い".into(),

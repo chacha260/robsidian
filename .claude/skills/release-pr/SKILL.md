@@ -29,4 +29,5 @@ description: Robsidian の変更を、コミット前の確認からプルリク
 
 - Release のワークフローが終わるのを待ち、`releases/tags/v<バージョン>` に Windows・macOS・Linux の3つのファイルがあることを確かめてから「公開した」と伝える
 - `The job was not acquired by Runner of type hosted` は、GitHub の macOS のマシン不足で、コードの問題ではない。失敗したジョブを1回再実行し、だめなら2時間ほど空ける（すぐ繰り返しても同じ結果になる）
+- 配布の形（`packaging/`）を変えたら、`packaging/package.sh` が CI の3つの OS で通ったことも確かめる
 - テストや lint の失敗は原因を直す。テストを飛ばして通さない

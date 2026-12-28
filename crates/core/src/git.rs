@@ -12,10 +12,11 @@ const EXCLUDES: &[&str] = &[
     ":(exclude).robsidian/history",
     ":(exclude).robsidian/workspace.json",
     ":(exclude).robsidian/cache",
+    ":(exclude).robsidian/print",
 ];
 
 fn git(root: &Path) -> Command {
-    let mut c = Command::new("git");
+    let mut c = crate::proc::background("git");
     c.current_dir(root)
         // 日本語のファイル名を \343\201... のようにエスケープさせない
         .args(["-c", "core.quotepath=off"])

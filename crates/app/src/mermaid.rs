@@ -53,7 +53,7 @@ fn render(command: &str, input: &Path, output: &Path, dark: bool) -> Result<(), 
         if dark { "dark" } else { "default" }
     );
     let mut c = if cfg!(windows) {
-        let mut c = Command::new("cmd");
+        let mut c = robsidian_core::proc::background("cmd");
         c.arg("/C").arg(&line);
         c
     } else {

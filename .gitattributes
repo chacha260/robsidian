@@ -1,0 +1,2 @@
+# Windows でも sh で動かせるように
+*.sh text eol=lf

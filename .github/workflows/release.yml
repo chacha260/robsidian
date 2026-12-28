@@ -80,22 +80,9 @@ jobs:
       - run: cargo test --workspace
       - run: cargo build --release --workspace
 
-      - name: Package (Windows)
-        if: runner.os == 'Windows'
+      - name: Package
         shell: bash
-        run: |
-          dir="robsidian-${TAG}-${{ matrix.name }}"
-          mkdir "$dir"
-          cp target/release/robsidian.exe target/release/rob.exe README.md "$dir/"
-          7z a "$dir.zip" "$dir"
-
-      - name: Package (macOS / Linux)
-        if: runner.os != 'Windows'
-        run: |
-          dir="robsidian-${TAG}-${{ matrix.name }}"
-          mkdir "$dir"
-          cp target/release/robsidian target/release/rob README.md "$dir/"
-          tar czf "$dir.tar.gz" "$dir"
+        run: packaging/package.sh "$TAG" "${{ matrix.name }}"
 
       # ほかの OS のビルドを待たずに、できたものから公開する（macOS のマシンが空かないときに、
       # Windows 版と Linux 版まで遅れないように）。リリースは最初に終わったジョブが作る

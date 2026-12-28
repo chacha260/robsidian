@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Robsidian
+Comment=Obsidian 互換の vault を扱うノートアプリ
+Exec=robsidian
+Icon=robsidian
+Terminal=false
+Categories=Office;TextEditor;
+StartupWMClass=robsidian

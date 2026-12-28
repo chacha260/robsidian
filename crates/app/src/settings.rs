@@ -10,10 +10,21 @@ pub struct Outcome {
     pub close: bool,
     /// フォントの指定を変えた（再読み込みが必要）
     pub font: bool,
+    /// 新しい版が出ているかを今すぐ確かめる
+    pub check_updates: bool,
     /// ショートカットを変えた
     pub keys: bool,
     /// このプラグインの許可を求める
     pub trust_plugin: Option<String>,
+}
+
+/// 設定画面に見せる、今の状態
+pub struct Env<'a> {
+    pub vault: Option<&'a Vault>,
+    pub current_note: Option<&'a str>,
+    pub font_in_use: Option<&'a str>,
+    pub plugins: &'a crate::plugins::Plugins,
+    pub updates: &'a crate::updates::Updates,
 }
 
 pub struct SettingsView {
@@ -51,15 +62,14 @@ impl SettingsView {
         }
     }
 
-    pub fn show(
-        &mut self,
-        ctx: &egui::Context,
-        cfg: &mut Config,
-        vault: Option<&Vault>,
-        current_note: Option<&str>,
-        font_in_use: Option<&str>,
-        plugins: &crate::plugins::Plugins,
-    ) -> Outcome {
+    pub fn show(&mut self, ctx: &egui::Context, cfg: &mut Config, env: Env) -> Outcome {
+        let Env {
+            vault,
+            current_note,
+            font_in_use,
+            plugins,
+            updates,
+        } = env;
         let mut out = Outcome {
             keys: self.shortcuts.capture(ctx, &mut cfg.shortcuts),
             ..Default::default()
@@ -247,6 +257,26 @@ impl SettingsView {
                     if cfg.history_versions == 0 {
                         ui.colored_label(ui.visuals().warn_fg_color, "履歴を残しません");
                     }
+
+                    section(ui, "更新");
+                    ui.horizontal(|ui| {
+                        ui.label(format!("今の版: {}", crate::updates::CURRENT));
+                        let check = egui::Button::new("今すぐ確かめる").small();
+                        out.check_updates = ui.add_enabled(!updates.busy(), check).clicked();
+                        if updates.busy() {
+                            ui.spinner();
+                        }
+                        if let Some(tag) = crate::updates::available(cfg) {
+                            ui.hyperlink_to(
+                                format!("新しい版 {tag} があります"),
+                                robsidian_core::update::page(tag),
+                            );
+                        } else if let Some(m) = &updates.message {
+                            ui.weak(m);
+                        }
+                    });
+                    ui.checkbox(&mut cfg.check_updates, "1日に1回、新しい版が出ているかを確かめて知らせる")
+                        .on_hover_text("GitHub に問い合わせます。送るのは問い合わせだけで、ノートや設定の内容は送りません。入れ替えは自分で行います");
 
                     if let Some(vault) = vault {
                         section(ui, "このvault");

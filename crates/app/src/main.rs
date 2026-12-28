@@ -33,6 +33,7 @@ mod shortcuts;
 mod sidebar;
 mod theme;
 mod unused_view;
+mod updates;
 mod vim;
 mod wheel;
 mod workspace;
@@ -41,10 +42,12 @@ use eframe::egui;
 use std::path::PathBuf;
 
 fn main() -> eframe::Result {
-    robsidian_core::usercmd::run_in_own_group();
+    robsidian_core::proc::for_gui();
     let vault = std::env::args_os().nth(1).map(PathBuf::from);
     let viewport = egui::ViewportBuilder::default()
         .with_title("Robsidian")
+        // Linux で、.desktop のアイコンと窓を結び付ける名前
+        .with_app_id("robsidian")
         .with_inner_size([1280.0, 800.0])
         .with_min_inner_size([640.0, 400.0]);
     let icon = eframe::icon_data::from_png_bytes(include_bytes!("../../../assets/icon-256.png"));
