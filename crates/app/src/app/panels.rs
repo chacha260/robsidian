@@ -92,12 +92,12 @@ impl App {
                 }
                 let active = (icon == Icon::Mic && recording)
                     .then_some(egui::Color32::from_rgb(0xe9, 0x3e, 0x3e));
-                if button(ui, icon, size, active).on_hover_text(tip).clicked() {
+                if button(ui, icon, size, active, tip).clicked() {
                     actions.extend(action);
                 }
             }
             if f.workspaces {
-                let resp = button(ui, Icon::Workspaces, size, None).on_hover_text("ワークスペース");
+                let resp = button(ui, Icon::Workspaces, size, None, "ワークスペース");
                 egui::Popup::menu(&resp)
                     .align(egui::RectAlign::RIGHT_START)
                     .show(|ui| {
@@ -115,10 +115,8 @@ impl App {
         });
         ui.with_layout(Layout::bottom_up(Align::Center), |ui| {
             ui.add_space(6.0);
-            if button(ui, Icon::Gear, size, None)
-                .on_hover_text(tip("設定", Command::Settings))
-                .clicked()
-            {
+            let tip = tip("設定", Command::Settings);
+            if button(ui, Icon::Gear, size, None, &tip).clicked() {
                 actions.push(Action::Run(Command::Settings));
             }
         });
@@ -135,9 +133,14 @@ impl App {
         ui.horizontal(|ui| {
             // リボンを出していないときは、左端に設定を開く歯車（コマンドパレットをオフにしても開けるように）
             if (self.vault.is_none() || !self.cfg.show_ribbon)
-                && crate::ribbon::button(ui, crate::ribbon::Icon::Gear, 20.0, None)
-                    .on_hover_text(self.keys.tip("設定", Command::Settings))
-                    .clicked()
+                && crate::ribbon::button(
+                    ui,
+                    crate::ribbon::Icon::Gear,
+                    20.0,
+                    None,
+                    &self.keys.tip("設定", Command::Settings),
+                )
+                .clicked()
             {
                 git_cmd = Some(Command::Settings);
             }
@@ -318,7 +321,10 @@ impl App {
         ui.horizontal(|ui| {
             for (t, name, on) in tabs {
                 if on {
-                    ui.selectable_value(&mut self.left_tab, t, name);
+                    let tab = ui.selectable_value(&mut self.left_tab, t, name);
+                    if t == LeftTab::Bookmarks {
+                        tab.tip("ブックマーク");
+                    }
                 }
             }
         });
@@ -421,7 +427,7 @@ impl App {
                 let edit = TextEdit::singleline(&mut self.search_query)
                     .hint_text("検索  例: rust -古い tag:memo")
                     .desired_width(f32::INFINITY);
-                let response = ui.add(edit);
+                let response = ui.add(edit).named("vault全体を検索");
                 if std::mem::take(&mut self.focus_search) {
                     response.request_focus();
                 }
@@ -538,7 +544,8 @@ impl App {
                         TextEdit::singleline(&mut self.task_filter)
                             .hint_text("絞り込み 例: tag:work 予算")
                             .desired_width(ui.available_width() - 60.0),
-                    );
+                    )
+                    .named("タスクを絞り込む");
                     ui.toggle_value(&mut self.task_show_done, "完了");
                 });
                 let today = chrono::Local::now().date_naive();
@@ -593,7 +600,7 @@ impl App {
                         for t in items {
                             ui.horizontal(|ui| {
                                 let mut done = t.task.done();
-                                if ui.checkbox(&mut done, "").changed() {
+                                if ui.checkbox(&mut done, "").named(&t.task.text).changed() {
                                     actions.push(Action::ToggleTask(t.path.clone(), t.task.line, t.task.text.clone()));
                                 }
                                 // 優先度（指定があるときだけ）
@@ -1034,8 +1041,8 @@ impl App {
                 Icon::SidebarLeft,
                 24.0,
                 self.cfg.show_left.then_some(on),
+                &self.keys.tip("左サイドバーの表示切替", Command::ToggleLeft),
             )
-            .on_hover_text(self.keys.tip("左サイドバーの表示切替", Command::ToggleLeft))
             .clicked()
             {
                 self.cfg.show_left = !self.cfg.show_left;
@@ -1098,8 +1105,8 @@ impl App {
                     Icon::SidebarRight,
                     24.0,
                     self.cfg.show_right.then_some(on),
+                    &self.keys.tip("右サイドバーの表示切替", Command::ToggleRight),
                 )
-                .on_hover_text(self.keys.tip("右サイドバーの表示切替", Command::ToggleRight))
                 .clicked()
                 {
                     self.cfg.show_right = !self.cfg.show_right;

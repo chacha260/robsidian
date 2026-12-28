@@ -4,6 +4,7 @@
 //! 型に合った入力欄を出す。型は Obsidian と同じく `.obsidian/types.json` に保存し、
 //! 指定が無ければ値から推測する。行の先頭の型の印をクリックすると型を変えられる。
 
+use crate::access::Named as _;
 use crate::editor::Colors;
 use chrono::{Datelike, Local, NaiveDate};
 use eframe::egui::{self, RichText, TextEdit};
@@ -164,6 +165,7 @@ impl PropsPanel {
                         }
                         if ui
                             .small_button("×")
+                            .named(&format!("{}を消す", p.key))
                             .on_hover_text("このプロパティを消す")
                             .clicked()
                         {
@@ -222,7 +224,9 @@ impl PropsPanel {
         } else {
             "新しい名前"
         };
-        let resp = ui.add_sized(size, TextEdit::singleline(buf).id(id).hint_text(hint));
+        let resp = ui
+            .add_sized(size, TextEdit::singleline(buf).id(id).hint_text(hint))
+            .named(hint);
         if *everywhere {
             resp.clone()
                 .on_hover_text("Enter で、この名前のプロパティをすべてのノートで変えます");
@@ -314,7 +318,7 @@ impl PropsPanel {
         match ty {
             PropType::Checkbox => {
                 let mut on = current.trim() == "true";
-                if ui.checkbox(&mut on, "").changed() {
+                if ui.checkbox(&mut on, "").named(&p.key).changed() {
                     return Some(props::set_plain(
                         text,
                         &p.key,
@@ -348,7 +352,7 @@ impl PropsPanel {
                 if !number_ok {
                     edit = edit.text_color(ui.visuals().error_fg_color);
                 }
-                let resp = ui.add(edit);
+                let resp = ui.add(edit).named(&p.key);
                 if !number_ok {
                     resp.clone()
                         .on_hover_text("数値ではありません（確定しても書き込みません）");
@@ -430,12 +434,14 @@ impl PropsPanel {
             if !focused {
                 *buf = time.clone();
             }
-            let resp = ui.add(
-                TextEdit::singleline(buf)
-                    .id(id)
-                    .hint_text("HH:MM")
-                    .desired_width(56.0),
-            );
+            let resp = ui
+                .add(
+                    TextEdit::singleline(buf)
+                        .id(id)
+                        .hint_text("HH:MM")
+                        .desired_width(56.0),
+                )
+                .named(&format!("{key}（時刻）"));
             if resp.lost_focus() {
                 let t = buf.trim();
                 let ok = chrono::NaiveTime::parse_from_str(t, "%H:%M").is_ok();
@@ -475,11 +481,13 @@ impl PropsPanel {
         let focus_new = std::mem::take(&mut self.focus_new);
         let mut chosen: Option<String> = None;
         ui.horizontal(|ui| {
-            let edit = ui.add(
-                TextEdit::singleline(&mut key)
-                    .hint_text("新しいプロパティの名前")
-                    .desired_width(200.0),
-            );
+            let edit = ui
+                .add(
+                    TextEdit::singleline(&mut key)
+                        .hint_text("新しいプロパティの名前")
+                        .desired_width(200.0),
+                )
+                .named("新しいプロパティの名前");
             if focus_new {
                 edit.request_focus();
             }

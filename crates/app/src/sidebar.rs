@@ -1,5 +1,6 @@
 //! 左サイドバーの部品: 月のカレンダーと、タグの木。
 
+use crate::access::Named as _;
 use crate::editor::Colors;
 use chrono::{Datelike, Duration, Local, NaiveDate};
 use eframe::egui::{self, Color32, RichText};
@@ -24,13 +25,13 @@ pub fn calendar(
 ) -> Option<NaiveDate> {
     let mut out = None;
     ui.horizontal(|ui| {
-        if ui.small_button("<").on_hover_text("前の月").clicked() {
+        if ui.small_button("<").tip("前の月").clicked() {
             *month = month
                 .checked_sub_months(chrono::Months::new(1))
                 .unwrap_or(*month);
         }
         ui.label(RichText::new(format!("{}年{}月", month.year(), month.month())).strong());
-        if ui.small_button(">").on_hover_text("次の月").clicked() {
+        if ui.small_button(">").tip("次の月").clicked() {
             *month = month
                 .checked_add_months(chrono::Months::new(1))
                 .unwrap_or(*month);

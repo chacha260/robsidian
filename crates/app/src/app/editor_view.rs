@@ -35,6 +35,7 @@ impl App {
             return;
         };
         let ctx = ui.ctx().clone();
+        let title = tab.title().to_string();
         let id = editor_id(&tab.path);
         let size = cfg.font_size;
         let colors = theme.colors(cfg.dark);
@@ -563,6 +564,7 @@ impl App {
                                     })
                                     .layouter(&mut layouter)
                                     .show(ui);
+                                output.response.response.clone().named(&title);
                                 (output, background)
                             })
                             .inner
@@ -748,7 +750,7 @@ impl App {
                             ' ' => "クリックで完了にする",
                             _ => "クリックで未完了に戻す",
                         };
-                        if hit.on_hover_text(label).clicked() {
+                        if hit.button_named(label).on_hover_text(label).clicked() {
                             // Obsidian と同じく、未完了なら完了に、それ以外の状態なら未完了に戻す
                             let next = if *status == ' ' { 'x' } else { ' ' };
                             toggle = Some((deco.chars.start + 1, next));
@@ -937,14 +939,11 @@ impl App {
                         if hit.hovered() {
                             ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
                         }
-                        if hit
-                            .on_hover_text(if playing.is_some() {
-                                "止める"
-                            } else {
-                                "再生する"
-                            })
-                            .clicked()
-                        {
+                        let tip = match playing {
+                            Some(_) => "止める",
+                            None => "再生する",
+                        };
+                        if hit.button_named(tip).on_hover_text(tip).clicked() {
                             actions.push(Action::PlayAudio(file));
                         }
                     }
@@ -1871,8 +1870,8 @@ pub(super) fn fold_arrow(
     if hit.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
-    hit.on_hover_text(if open { "折りたたむ" } else { "開く" })
-        .clicked()
+    let tip = if open { "折りたたむ" } else { "開く" };
+    hit.button_named(tip).on_hover_text(tip).clicked()
 }
 
 /// 本文の右クリックのメニュー。何か選んだら Some（アプリの動作が要らないものは中身が None）

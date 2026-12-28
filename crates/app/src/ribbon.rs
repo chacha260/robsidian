@@ -2,6 +2,7 @@
 //!
 //! フォントに記号の字が無いことがあるので、すべて線と図形で描く（Lucide 風の細い線）。
 
+use crate::access::Named as _;
 use eframe::egui::{self, Color32, Pos2, Rect, Sense, Shape, Stroke, Vec2};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -38,8 +39,14 @@ pub enum Icon {
     SidebarRight,
 }
 
-/// アイコンのボタン。`size` はボタンの一辺、`active` なら色を付ける（録音中など）
-pub fn button(ui: &mut egui::Ui, icon: Icon, size: f32, active: Option<Color32>) -> egui::Response {
+/// アイコンのボタン。`size` はボタンの一辺、`active` なら色を付ける（録音中など）。`tip` は説明
+pub fn button(
+    ui: &mut egui::Ui,
+    icon: Icon,
+    size: f32,
+    active: Option<Color32>,
+    tip: &str,
+) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(Vec2::splat(size), Sense::click());
     if response.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -58,7 +65,7 @@ pub fn button(ui: &mut egui::Ui, icon: Icon, size: f32, active: Option<Color32>)
         ui.visuals().panel_fill
     };
     paint(ui.painter(), inner, icon, color, bg);
-    response
+    response.button_named(tip).on_hover_text(tip)
 }
 
 /// 18x18 の枠の中の、(0〜1, 0〜1) の位置

@@ -132,6 +132,7 @@ impl App {
                 && !pinned
                 && ui
                     .small_button("×")
+                    .named(&format!("{}を閉じる", tab.title()))
                     .on_hover_text(self.keys.tip("閉じる", Command::CloseTab))
                     .clicked()
             {
@@ -254,11 +255,7 @@ impl App {
         let rect = ui.max_rect();
         ui.horizontal(|ui| {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui
-                    .small_button("×")
-                    .on_hover_text("このペインを閉じる")
-                    .clicked()
-                {
+                if ui.small_button("×").tip("このペインを閉じる").clicked() {
                     actions.push(Action::ClosePane(id));
                 }
                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
@@ -857,10 +854,10 @@ impl App {
                         });
                 });
                 ui.horizontal(|ui| {
-                    if ui.button("◀").clicked() {
+                    if ui.button("◀").named("前のスライド").clicked() {
                         index = index.saturating_sub(1);
                     }
-                    if ui.button("▶").clicked() {
+                    if ui.button("▶").named("次のスライド").clicked() {
                         index = (index + 1).min(last);
                     }
                     ui.weak(format!(

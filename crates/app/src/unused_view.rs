@@ -1,5 +1,6 @@
 //! 使っていない添付ファイルの整理。一覧から選んだものをゴミ箱へ移す（自動では消さない）。
 
+use crate::access::Named as _;
 use crate::preview;
 use eframe::egui::{self, RichText, ScrollArea};
 use robsidian_core::unused::{size_label, Unused};
@@ -88,7 +89,7 @@ impl UnusedView {
                     for f in files {
                         ui.horizontal(|ui| {
                             let mut on = self.selected.contains(&f.path);
-                            if ui.checkbox(&mut on, "").changed() {
+                            if ui.checkbox(&mut on, "").named(&f.path).changed() {
                                 if on {
                                     self.selected.insert(f.path.clone());
                                 } else {

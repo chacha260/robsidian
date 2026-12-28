@@ -1,6 +1,7 @@
 //! Robsidian — Obsidian互換vaultのためのネイティブMarkdownノートアプリ。
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod access;
 mod app;
 mod base_view;
 mod canvas_view;

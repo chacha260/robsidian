@@ -1,5 +1,6 @@
 //! アプリ本体: 状態管理と画面全体のレイアウト。
 
+use crate::access::Named as _;
 use crate::commands::{Command, COMMANDS};
 use crate::config::{Config, FileSort, ViewMode};
 use crate::edit;

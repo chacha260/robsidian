@@ -836,3 +836,93 @@ mod files {
         assert_eq!(ui.text(), "前![[図.png]]![[図 1.png]]後");
     }
 }
+
+/// 押せるものと入力欄で、読み上げる名前（文字か数字を含むもの）の無いもの
+fn unnamed(ui: &Ui) -> Vec<String> {
+    use egui::accesskit::Role;
+    use egui_kittest::kittest::NodeT;
+    let named = |s: Option<String>| s.is_some_and(|s| s.chars().any(char::is_alphanumeric));
+    let mut out = Vec::new();
+    for node in ui.h.root().children_recursive() {
+        let node = node.accesskit_node();
+        let role = node.role();
+        // 文字を見せるだけのものは、その文字が読まれる
+        let control = matches!(
+            role,
+            Role::Button
+                | Role::CheckBox
+                | Role::RadioButton
+                | Role::ComboBox
+                | Role::Link
+                | Role::Slider
+                | Role::SpinButton
+                | Role::TextInput
+                | Role::MultilineTextInput
+        );
+        if control && !named(node.label()) && !(role == Role::ComboBox && named(node.value())) {
+            let (label, at) = (node.label().unwrap_or_default(), node.data().bounds());
+            out.push(format!("{role:?} {label:?} {at:?}"));
+        }
+    }
+    out
+}
+
+#[test]
+fn controls_have_names_for_screen_readers() {
+    use egui_kittest::kittest::Queryable as _;
+    let mut ui = Ui::new(&[
+        (
+            "a.md",
+            "---\nk: 1\nd: 2026-01-01T10:00\ntags: [x]\n---\n# 見出し\n\n- [ ] する [[b]]\n",
+        ),
+        ("b.md", "[[a]] a"),
+        ("d/c.md", ""),
+        ("x.png", ""),
+    ]);
+    let ctx = ui.h.ctx.clone();
+    ui.end("a.md");
+    assert_eq!(unnamed(&ui), Vec::<String>::new(), "本文");
+    // 自分で描いたボタン
+    ui.h.get_by_label("新しいキャンバスを作る");
+    ui.h.get_by_label("クリックで完了にする");
+    let settings = ui.app().keys.tip("設定", Command::Settings);
+    ui.h.get_by_label(&settings);
+    ui.h.get_by_label("aを閉じる");
+    for tab in [
+        LeftTab::Search,
+        LeftTab::Tags,
+        LeftTab::Tasks,
+        LeftTab::Bookmarks,
+    ] {
+        ui.app().left_tab = tab;
+        ui.frames(3);
+        assert_eq!(unnamed(&ui), Vec::<String>::new(), "左サイドバー");
+    }
+    ui.app().run(Command::Replace, &ctx);
+    ui.frames(3);
+    assert_eq!(unnamed(&ui), Vec::<String>::new(), "検索バー");
+    ui.app().run(Command::Palette, &ctx);
+    ui.frames(3);
+    assert_eq!(unnamed(&ui), Vec::<String>::new(), "コマンドパレット");
+    ui.app().palette = None;
+    for command in [
+        Command::Settings,
+        Command::ReplaceAll,
+        Command::NewNote,
+        Command::InsertTable,
+        Command::UnusedFiles,
+        Command::ToggleGraph,
+    ] {
+        ui.app().settings = None;
+        ui.app().replace_all = None;
+        ui.app().unused = None;
+        ui.app().dialog = None;
+        ui.app().run(command, &ctx);
+        ui.frames(3);
+        if command == Command::ReplaceAll {
+            ui.app().open_replace_all("a".into());
+            ui.frames(3);
+        }
+        assert_eq!(unnamed(&ui), Vec::<String>::new(), "{command:?}");
+    }
+}

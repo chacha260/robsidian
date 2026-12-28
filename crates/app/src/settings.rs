@@ -1,5 +1,6 @@
 //! 設定画面。変更はすぐに反映し、閉じるときに保存する。
 
+use crate::access::Named as _;
 use crate::config::{Config, Features, ViewMode, FEATURES};
 use eframe::egui::{self, RichText, Slider};
 use robsidian_core::uri::SCHEMES;
@@ -124,7 +125,7 @@ impl SettingsView {
                             });
                             ui.end_row();
                             ui.label("文字サイズ");
-                            ui.add(Slider::new(&mut cfg.font_size, 11.0..=24.0).step_by(1.0));
+                            ui.add(Slider::new(&mut cfg.font_size, 11.0..=24.0).step_by(1.0)).named("文字サイズ");
                             ui.end_row();
                             ui.label("読みやすい行幅");
                             ui.horizontal(|ui| {
@@ -134,7 +135,8 @@ impl SettingsView {
                                     Slider::new(&mut cfg.max_width, 480.0..=1400.0)
                                         .step_by(20.0)
                                         .suffix(" px"),
-                                );
+                                )
+                                .named("本文の幅");
                             });
                             ui.end_row();
                             ui.label("スクロール");
@@ -163,7 +165,8 @@ impl SettingsView {
                             egui::TextEdit::singleline(&mut self.font_input)
                                 .hint_text("例: C:/Windows/Fonts/meiryo.ttc")
                                 .desired_width(400.0),
-                        );
+                        )
+                        .named("日本語フォント");
                         if ui.button("適用").clicked() {
                             cfg.font_path = self.font_input.trim().to_string();
                             out.font = true;
@@ -205,7 +208,7 @@ impl SettingsView {
                     ui.checkbox(&mut cfg.auto_pair, "括弧を自動で閉じ、選択範囲を記号で囲む");
                     ui.horizontal(|ui| {
                         ui.label("自動保存までの時間");
-                        ui.add(Slider::new(&mut cfg.autosave_secs, 0.3..=10.0).suffix(" 秒"));
+                        ui.add(Slider::new(&mut cfg.autosave_secs, 0.3..=10.0).suffix(" 秒")).named("自動保存までの時間");
                     });
 
                     section(ui, "ショートカット");
@@ -226,11 +229,13 @@ impl SettingsView {
                     ui.horizontal(|ui| {
                         ui.label("自動でコミットする間隔");
                         ui.add(Slider::new(&mut cfg.git_auto_commit_mins, 0..=120).suffix(" 分"))
+                            .named("自動でコミットする間隔")
                             .on_hover_text("変更があるときだけ、「自動スナップショット 日時」としてコミットします");
                     });
                     ui.horizontal(|ui| {
                         ui.label("リモートを確認する間隔");
                         ui.add(Slider::new(&mut cfg.git_auto_fetch_mins, 0..=120).suffix(" 分"))
+                            .named("リモートを確認する間隔")
                             .on_hover_text("git fetch でリモートの情報を取ってきて、ステータスバーの ↑↓ の件数を新しくします（取り込みはしません）");
                     });
 
@@ -238,6 +243,7 @@ impl SettingsView {
                     ui.horizontal(|ui| {
                         ui.label("Mermaid図のコマンド");
                         ui.add(egui::TextEdit::singleline(&mut cfg.mermaid_command).desired_width(240.0))
+                            .named("Mermaid図のコマンド")
                             .on_hover_text("後ろに -i 入力 -o 出力 -b transparent -t テーマ を付けて実行します。空にすると使いません");
                     });
                     ui.weak("mermaid-cli（mmdc）が入っていれば、```mermaid の図を画像にして表示します");
@@ -280,10 +286,10 @@ impl SettingsView {
                         .spacing([16.0, 8.0])
                         .show(ui, |ui| {
                             ui.label("残す件数（ノートごと）");
-                            ui.add(Slider::new(&mut cfg.history_versions, 0..=200).suffix(" 件"));
+                            ui.add(Slider::new(&mut cfg.history_versions, 0..=200).suffix(" 件")).named("残す件数（ノートごと）");
                             ui.end_row();
                             ui.label("残す日数");
-                            ui.add(Slider::new(&mut cfg.history_days, 1..=365).suffix(" 日"));
+                            ui.add(Slider::new(&mut cfg.history_days, 1..=365).suffix(" 日")).named("残す日数");
                             ui.end_row();
                         });
                     if cfg.history_versions == 0 {
@@ -518,7 +524,8 @@ fn catalog_section(
                     egui::TextEdit::singleline(&mut cfg.plugin_catalog)
                         .hint_text("https://…/catalog.json")
                         .desired_width(380.0),
-                );
+                )
+                .named("プラグインの一覧の URL");
                 let url = cfg.plugin_catalog.trim().to_string();
                 if ui
                     .add_enabled(st.loading.is_none() && !url.is_empty(), egui::Button::new("読み込む"))
@@ -548,7 +555,7 @@ fn catalog_section(
                     return;
                 }
             };
-            ui.add(egui::TextEdit::singleline(&mut st.query).hint_text("絞り込み"));
+            ui.add(egui::TextEdit::singleline(&mut st.query).hint_text("絞り込み")).named("プラグインを絞り込む");
             let hits = plugin_catalog::search(catalog, &st.query);
             if hits.is_empty() {
                 ui.weak("一致するプラグインはありません");

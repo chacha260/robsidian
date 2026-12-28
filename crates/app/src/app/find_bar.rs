@@ -134,12 +134,14 @@ impl App {
             .inner_margin(egui::Margin::symmetric(8, 4))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    let query = ui.add(
-                        TextEdit::singleline(&mut bar.query.text)
-                            .id(egui::Id::unique("find-query"))
-                            .hint_text("ノート内を検索")
-                            .desired_width(240.0),
-                    );
+                    let query = ui
+                        .add(
+                            TextEdit::singleline(&mut bar.query.text)
+                                .id(egui::Id::unique("find-query"))
+                                .hint_text("ノート内を検索")
+                                .desired_width(240.0),
+                        )
+                        .named("ノート内を検索");
                     if std::mem::take(&mut bar.focus) {
                         query.request_focus();
                         // 入力済みの語は全選択して、そのまま打ち直せるようにする
@@ -170,9 +172,9 @@ impl App {
                         }
                     }
                     ui.toggle_value(&mut bar.query.case, "Aa")
-                        .on_hover_text("大文字と小文字を区別");
+                        .tip("大文字と小文字を区別");
                     ui.toggle_value(&mut bar.query.regex, ".*")
-                        .on_hover_text("正規表現（置換で $1 などが使える）");
+                        .tip("正規表現（置換で $1 などが使える）");
                     match (&bar.error, bar.matches.len(), bar.current) {
                         (Some(_), _, _) => {
                             ui.colored_label(ui.visuals().error_fg_color, "正規表現の誤り")
@@ -191,14 +193,14 @@ impl App {
                     }
                     if ui
                         .small_button("↑")
-                        .on_hover_text("前 (Shift+Enter / Shift+F3)")
+                        .tip("前 (Shift+Enter / Shift+F3)")
                         .clicked()
                     {
                         step = Some(false);
                     }
                     if ui
                         .small_button("↓")
-                        .on_hover_text(match self.keys.text(Command::FindNext) {
+                        .tip(match self.keys.text(Command::FindNext) {
                             Some(k) => format!("次（Enter / {k}）"),
                             None => "次（Enter）".into(),
                         })
@@ -208,17 +210,19 @@ impl App {
                     }
                     ui.toggle_value(&mut bar.show_replace, "置換")
                         .on_hover_text(self.keys.tip("置換の欄を出す", Command::Replace));
-                    if ui.small_button("×").on_hover_text("閉じる (Esc)").clicked() {
+                    if ui.small_button("×").tip("閉じる (Esc)").clicked() {
                         close = true;
                     }
                 });
                 if bar.show_replace {
                     ui.horizontal(|ui| {
-                        let field = ui.add(
-                            TextEdit::singleline(&mut bar.replace)
-                                .hint_text("置換後の文字列")
-                                .desired_width(240.0),
-                        );
+                        let field = ui
+                            .add(
+                                TextEdit::singleline(&mut bar.replace)
+                                    .hint_text("置換後の文字列")
+                                    .desired_width(240.0),
+                            )
+                            .named("置換後の文字列");
                         if std::mem::take(&mut bar.focus_replace) {
                             field.request_focus();
                         }

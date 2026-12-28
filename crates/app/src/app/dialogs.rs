@@ -67,7 +67,7 @@ impl App {
             let edit = TextEdit::singleline(message)
                 .hint_text("コミットメッセージ")
                 .desired_width(f32::INFINITY);
-            let r = ui.add(edit);
+            let r = ui.add(edit).named("コミットメッセージ");
             if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
                 commit = Some(true);
             } else {
@@ -396,7 +396,7 @@ impl App {
                     let edit = TextEdit::singleline(&mut p.query)
                         .hint_text(hint)
                         .desired_width(f32::INFINITY);
-                    ui.add(edit).request_focus();
+                    ui.add(edit).named(hint).request_focus();
                     ui.separator();
                     ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
                         ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
@@ -571,7 +571,7 @@ impl App {
                 let edit = TextEdit::singleline(value)
                     .hint_text(hint)
                     .desired_width(f32::INFINITY);
-                let response = ui.add(edit);
+                let response = ui.add(edit).named(title);
                 response.request_focus();
             };
             match dialog {
@@ -668,10 +668,10 @@ impl App {
                     ui.add_space(4.0);
                     egui::Grid::new("table-size").show(ui, |ui| {
                         ui.label("列");
-                        ui.add(egui::DragValue::new(columns).range(1..=30));
+                        ui.add(egui::DragValue::new(columns).range(1..=30)).named("列");
                         ui.end_row();
                         ui.label("行（見出しを除く）");
-                        ui.add(egui::DragValue::new(rows).range(0..=200));
+                        ui.add(egui::DragValue::new(rows).range(0..=200)).named("行（見出しを除く）");
                         ui.end_row();
                     });
                     ui.weak("表の中では、Tab で次のセル、Enter で下のセルへ移ります");
@@ -680,7 +680,7 @@ impl App {
                     input(ui, "検索を残す", "名前（同じ名前なら上書き）", name);
                     ui.add_space(4.0);
                     ui.weak("条件");
-                    ui.add(TextEdit::singleline(query).desired_width(f32::INFINITY));
+                    ui.add(TextEdit::singleline(query).desired_width(f32::INFINITY)).named("条件");
                 }
                 Dialog::ToUtf8 {
                     path,
