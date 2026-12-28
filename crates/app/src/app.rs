@@ -580,6 +580,7 @@ pub struct App {
     /// 使っていない添付ファイルの一覧
     unused: Option<UnusedView>,
     replace_all: Option<ReplaceView>,
+    updates: crate::updates::Updates,
     /// コマンドのキー（`cfg.shortcuts` を反映したもの）
     keys: crate::shortcuts::Keys,
     /// 閉じたタブ（新しいものが後ろ）
@@ -709,6 +710,7 @@ impl App {
             tag_tree: None,
             unused: None,
             replace_all: None,
+            updates: Default::default(),
             keys,
             closed: Vec::new(),
             dropped: None,
@@ -1361,7 +1363,7 @@ impl App {
         ui.with_layout(Layout::bottom_up(Align::Center), |ui| {
             ui.add_space(6.0);
             if button(ui, Icon::Gear, size, None)
-                .on_hover_text("設定 (Ctrl+,)")
+                .on_hover_text(tip("設定", Command::Settings))
                 .clicked()
             {
                 actions.push(Action::Run(Command::Settings));
@@ -3421,11 +3423,17 @@ impl App {
         let out = view.show(
             ctx,
             &mut self.cfg,
-            self.vault.as_ref(),
-            note,
-            self.font_in_use.as_deref(),
-            &self.plugins,
+            crate::settings::Env {
+                vault: self.vault.as_ref(),
+                current_note: note,
+                font_in_use: self.font_in_use.as_deref(),
+                plugins: &self.plugins,
+                updates: &self.updates,
+            },
         );
+        if out.check_updates {
+            self.updates.check_now(ctx);
+        }
         if out.keys {
             self.keys = crate::shortcuts::Keys::new(&self.cfg.shortcuts);
         }
@@ -4388,7 +4396,7 @@ impl App {
             // リボンを出していないときは、左端に設定を開く歯車（コマンドパレットをオフにしても開けるように）
             if (self.vault.is_none() || !self.cfg.show_ribbon)
                 && crate::ribbon::button(ui, crate::ribbon::Icon::Gear, 20.0, None)
-                    .on_hover_text("設定 (Ctrl+,)")
+                    .on_hover_text(self.keys.tip("設定", Command::Settings))
                     .clicked()
             {
                 git_cmd = Some(Command::Settings);
@@ -4459,6 +4467,17 @@ impl App {
                     {
                         git_cmd = Some(Command::GitPull);
                     }
+                }
+            }
+            if let Some(tag) = crate::updates::available(&self.cfg) {
+                let label = RichText::new(format!("新しい版 {tag}")).color(ui.visuals().hyperlink_color);
+                if ui
+                    .add(egui::Button::new(label).frame(false))
+                    .on_hover_text("クリックで、変わった点とダウンロードのページをブラウザで開く")
+                    .clicked()
+                {
+                    let page = robsidian_core::update::page(tag);
+                    ui.ctx().open_url(egui::OpenUrl::new_tab(page));
                 }
             }
             for job in &self.jobs {
@@ -5276,7 +5295,7 @@ impl App {
                 24.0,
                 self.cfg.show_left.then_some(on),
             )
-            .on_hover_text("左サイドバーの表示切替 (Ctrl+\\)")
+            .on_hover_text(self.keys.tip("左サイドバーの表示切替", Command::ToggleLeft))
             .clicked()
             {
                 self.cfg.show_left = !self.cfg.show_left;
@@ -8743,6 +8762,7 @@ impl App {
             let _t = crate::profile::span("poll_external");
             self.poll_external(&ctx);
         }
+        self.updates.poll(&mut self.cfg, &ctx);
         self.apply_style(&ctx);
         if self.slideshow.is_some() {
             self.slides_ui(ui, &ctx);

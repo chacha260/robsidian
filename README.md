@@ -28,6 +28,21 @@ crates/
   app/    robsidian       egui製ネイティブGUI
 ```
 
+## 入れ方
+
+[Releases](https://github.com/chacha260/robsidian/releases) から、OS に合うファイルを取ってきて展開します。
+
+- **Windows**: `robsidian.exe` を開きます。開発者の署名が無いので、最初に SmartScreen の警告が出ることがあります（「詳細情報」→「実行」）。
+- **macOS**（Apple シリコン）: `Robsidian.app` を「アプリケーション」に移します。公証を受けていないので、そのままでは開けません。中身を信用できると判断したら、次のコマンドで開けるようにします。
+
+```bash
+xattr -dr com.apple.quarantine /Applications/Robsidian.app
+```
+
+- **Linux**: 展開したフォルダの `install.sh` で、自分のホーム（`~/.local`）に入ります。アプリの一覧にも出ます。外すときは `./install.sh --uninstall`。
+
+設定の「更新」で、新しい版が出ているかを確かめられます。オンにすると、1日に1回 GitHub に問い合わせて、ステータスバーで知らせます（既定はオフ。`curl` を使います）。入れ替えは自分で行います。
+
 ## ビルド
 
 Rust（stable）だけで足ります（Linux は下記の ALSA も）。Node.js・npm・WebView2は不要です。
@@ -658,7 +673,7 @@ Claude Desktop などでは、設定ファイルに次のように書きます�
 
 リリースは自動です。`main` が更新されるたびに GitHub Actions が走り、`Cargo.toml` の
 `version` に対応するリリース（`0.2.0` なら `v0.2.0`）がまだ無ければ、3つのOS向けにビルドして
-実行ファイル（Windowsは `robsidian.exe` と `rob.exe` 入りのzip）を GitHub Releases に添付します。
+配布の形（`packaging/package.sh`）にまとめて GitHub Releases に添付します。
 
 新しいバージョンを出すには、ルートの `Cargo.toml` の `version` を上げて `main` にマージするだけです。
 実行ファイルは OS ごとに、ビルドの終わったものから足されます（出たばかりのリリースには、まだ無い OS があることがあります）。

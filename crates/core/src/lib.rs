@@ -16,6 +16,7 @@ pub mod parse;
 pub mod plugin;
 pub mod plugin_catalog;
 pub mod plugin_wasm;
+pub mod proc;
 pub mod props;
 pub mod related;
 pub mod replace;
@@ -26,6 +27,7 @@ pub mod template;
 pub mod text;
 pub mod theme;
 pub mod unused;
+pub mod update;
 pub mod usercmd;
 pub mod vault;
 

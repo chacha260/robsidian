@@ -107,6 +107,11 @@ pub struct Config {
     pub git_auto_commit_mins: u32,
     /// git: この間隔（分）でリモートの情報を取ってくる（fetch。0 なら自動ではしない）
     pub git_auto_fetch_mins: u32,
+    /// 1日に1回、新しい版が出ているかを GitHub に問い合わせる
+    pub check_updates: bool,
+    /// 最後に問い合わせた時刻（UNIX 秒）と、分かっている最新の版
+    pub last_update_check: i64,
+    pub known_release: Option<String>,
     /// ローカル履歴に残す件数（0で残さない）と日数
     pub history_versions: usize,
     pub history_days: u64,
@@ -372,6 +377,9 @@ impl Default for Config {
             autosave_secs: 1.2,
             git_auto_commit_mins: 0,
             git_auto_fetch_mins: 0,
+            check_updates: false,
+            last_update_check: 0,
+            known_release: None,
             history_versions: 50,
             history_days: 30,
             vim: false,

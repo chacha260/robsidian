@@ -11,7 +11,6 @@ use serde::{Deserialize, Serialize};
 use sha2::Digest;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct FileRef {
@@ -44,10 +43,10 @@ pub struct Catalog {
 /// URL かパスの中身を取ってくる
 pub fn fetch(url: &str) -> Result<Vec<u8>> {
     if url.starts_with("http://") || url.starts_with("https://") {
-        let out = Command::new("curl")
+        let out = crate::proc::background("curl")
             .args(["-fsSL", "--max-time", "60", url])
             .output()
-            .context("curl を起動できません（プラグインの一覧を取るのに使います）")?;
+            .context("curl を起動できません（ネットワークから取ってくるのに使います）")?;
         if !out.status.success() {
             bail!(
                 "取得できません: {url}（{}）",
