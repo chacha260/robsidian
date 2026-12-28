@@ -43,7 +43,7 @@ pub fn handle(vault: &mut Vault, method: &str, params: &Value) -> Result<Value> 
         "query" | "tasks" => {
             let mut q = str_param(params, "query").unwrap_or("").to_string();
             if method == "tasks" && !q.contains("task:") {
-                q = format!("task:todo {q}");
+                q = format!("task:todo ({q})");
             }
             match search::run_query(vault, &q, today) {
                 search::QueryResult::Notes(n) => json!({ "notes": n }),

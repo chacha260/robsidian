@@ -45,6 +45,8 @@ pub struct Link {
 pub struct Parsed {
     pub headings: Vec<Heading>,
     pub links: Vec<Link>,
+    /// 同じノートの中へのリンク（`[[#見出し]]` / `[文字](#見出し)`）。`target` は空
+    pub local_links: Vec<Link>,
     /// `#` を除いたタグ（本文とfrontmatterの両方、重複なし、出現順）
     pub tags: Vec<String>,
     pub aliases: Vec<String>,
@@ -69,6 +71,10 @@ pub fn parse(text: &str) -> Parsed {
         offset = end;
     }
 
+    // コメント（%%…%%）の中の見出しとタスクは拾わない。リンクとタグは拾う（Obsidian と同じ）
+    let comments = crate::block::comments(text, offset, true);
+    let commented = |at: usize| comments.iter().any(|r| r.contains(&at));
+
     let mut fence: Option<(u8, usize)> = None;
     for raw in text[offset..].split_inclusive('\n') {
         let line = raw.trim_end_matches(['\n', '\r']);
@@ -78,17 +84,19 @@ pub fn parse(text: &str) -> Parsed {
         if let Some((ch, len)) = fence_marker(trimmed) {
             match fence {
                 None => fence = Some((ch, len)),
-                Some((open_ch, open_len)) if ch == open_ch && len >= open_len => fence = None,
+                Some(open) if closes_fence(trimmed, open) => fence = None,
                 _ => {}
             }
         } else if fence.is_none() {
-            if indent <= 3 {
+            let hidden = commented(offset + indent);
+            if indent <= 3 && !hidden {
                 if let Some(h) = parse_heading(trimmed, line_no) {
                     out.headings.push(h);
                 }
             }
             scan_inline(line, offset, line_no, &mut out);
-            if let Some((at, status, body)) = crate::task::task_in_line(line) {
+            let task = crate::task::task_in_line(line).filter(|_| !hidden);
+            if let Some((at, status, body)) = task {
                 let m = crate::task::meta(body);
                 out.tasks.push(crate::task::Task {
                     line: line_no,
@@ -110,7 +118,7 @@ pub fn parse(text: &str) -> Parsed {
 }
 
 /// 先頭が `---` で始まるYAML frontmatterの終端（閉じ `---` 行の直後）を返す。
-fn frontmatter_end(text: &str) -> Option<usize> {
+pub fn frontmatter_end(text: &str) -> Option<usize> {
     let first = text.split_inclusive('\n').next()?;
     if first.trim_end() != "---" {
         return None;
@@ -187,7 +195,7 @@ fn push_unique(list: &mut Vec<String>, v: &str) {
     }
 }
 
-fn fence_marker(trimmed: &str) -> Option<(u8, usize)> {
+pub(crate) fn fence_marker(trimmed: &str) -> Option<(u8, usize)> {
     let b = trimmed.as_bytes();
     let ch = *b.first()?;
     if ch != b'`' && ch != b'~' {
@@ -195,6 +203,13 @@ fn fence_marker(trimmed: &str) -> Option<(u8, usize)> {
     }
     let len = b.iter().take_while(|&&c| c == ch).count();
     (len >= 3).then_some((ch, len))
+}
+
+/// 行（左の空白を除いたもの）が、`open`（記号, 長さ）で始まったコードブロックを閉じるか。
+/// 後ろに文字がある行（```` ```rust ```` など）は閉じない（CommonMark と同じ）
+pub fn closes_fence(trimmed: &str, open: (u8, usize)) -> bool {
+    fence_marker(trimmed)
+        .is_some_and(|(ch, len)| ch == open.0 && len >= open.1 && trimmed[len..].trim().is_empty())
 }
 
 fn parse_heading(trimmed: &str, line: usize) -> Option<Heading> {
@@ -309,12 +324,17 @@ fn push_wikilink(
         None => (target_part, None),
     };
     let trimmed = name.trim();
-    if trimmed.is_empty() {
-        return; // `[[#見出し]]` は同一ノート内リンク
-    }
+    // `[[#見出し]]` は同一ノート内リンク
+    let list = if !trimmed.is_empty() {
+        &mut out.links
+    } else if heading.as_ref().is_some_and(|h| !h.is_empty()) {
+        &mut out.local_links
+    } else {
+        return;
+    };
     let lead = name.len() - name.trim_start().len();
     let start = inner_base + lead;
-    out.links.push(Link {
+    list.push(Link {
         kind: LinkKind::Wiki,
         target: trimmed.to_string(),
         heading,
@@ -349,19 +369,40 @@ fn finish_mdlink(path: &str, start: usize, embed: bool, line: usize, out: &mut P
         Some((f, h)) => (f, Some(percent_decode(h))),
         None => (path, None),
     };
-    if file.is_empty() || file.contains("://") || file.starts_with("mailto:") {
+    if file.contains("://") || file.starts_with("mailto:") {
         return;
     }
-    out.links.push(Link {
+    let (list, len) = if !file.is_empty() {
+        (&mut out.links, file.len())
+    } else if heading.as_ref().is_some_and(|h| !h.is_empty()) {
+        // `[文字](#見出し)` は、`#見出し` の全体を範囲にする
+        (&mut out.local_links, path.len())
+    } else {
+        return;
+    };
+    list.push(Link {
         kind: LinkKind::Markdown,
         target: percent_decode(file),
         heading,
         alias: None,
         embed,
         line,
-        span: start..start + file.len(),
-        full: start..start + file.len(),
+        span: start..start + len,
+        full: start..start + len,
     });
+}
+
+/// 見出しのアンカーにする文字列（英数字と日本語などはそのまま、空白は `-`）。
+pub fn slug(text: &str) -> String {
+    let mut out = String::new();
+    for c in text.trim().chars() {
+        if c.is_alphanumeric() || c == '-' || c == '_' {
+            out.extend(c.to_lowercase());
+        } else if c.is_whitespace() && !out.ends_with('-') {
+            out.push('-');
+        }
+    }
+    out.trim_matches('-').to_string()
 }
 
 pub fn percent_decode(s: &str) -> String {
@@ -448,6 +489,17 @@ mod tests {
         assert_eq!(p.links[0].target, "real");
         assert_eq!(p.links[0].line, 3);
         assert_eq!(p.tags, vec!["a1"]);
+        // 後ろに文字のある ``` では閉じない
+        assert!(parse("```\na\n```rust\n[[b]]\n```\n").links.is_empty());
+    }
+
+    #[test]
+    fn comments_hide_headings_and_tasks() {
+        let p = parse("# 一\n%%\n# 二\n- [ ] 隠\n[[リンク]] #タグ\n%%\n- [ ] 見\n");
+        assert_eq!(p.headings.len(), 1);
+        assert_eq!(p.tasks.len(), 1);
+        assert_eq!(p.tasks[0].text, "見");
+        assert_eq!((p.links.len(), p.tags.len()), (1, 1));
     }
 
     #[test]
@@ -467,6 +519,22 @@ mod tests {
         assert_eq!(p.links[0].target, "日本語ノート");
         assert_eq!(p.links[0].heading.as_deref(), Some("節"));
         assert_eq!(p.tags, vec!["タグ/子"]);
+        let src = "[[#節|表示]] ![[#^id]] [a](#sec) [[#]]";
+        let p = parse(src);
+        assert!(p.links.is_empty());
+        let got: Vec<_> = p
+            .local_links
+            .iter()
+            .map(|l| (l.heading.as_deref().unwrap(), l.embed, &src[l.full.clone()]))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("節", false, "[[#節|表示]]"),
+                ("^id", true, "![[#^id]]"),
+                ("sec", false, "#sec")
+            ]
+        );
     }
 
     #[test]

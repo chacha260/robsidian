@@ -22,7 +22,7 @@ pub struct LineHit {
 }
 
 /// `text` の中で、どれかの正規表現に一致したところ（位置の順。重なったものはつなげる）
-fn match_ranges(text: &str, terms: &[Regex]) -> Vec<(usize, usize)> {
+fn match_ranges(text: &str, terms: &[&Regex]) -> Vec<(usize, usize)> {
     let mut ranges: Vec<(usize, usize)> = terms
         .iter()
         .flat_map(|re| re.find_iter(text).map(|m| (m.start(), m.end())))
@@ -128,17 +128,66 @@ enum Sort {
     Priority,
 }
 
+/// 条件の対象を絞る書き方（`file:` `line:(…)` など）
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Scope {
+    /// ファイル名（フォルダは含まない）
+    File,
+    Path,
+    /// 本文だけ（ノートの名前は見ない）
+    Content,
+    /// 同じ行にある
+    Line,
+    /// 同じブロック（段落・リストの項目など）にある
+    Block,
+    /// 同じ見出しの下にある（次の見出しまで）
+    Section,
+}
+
+/// 検索条件の木
+#[derive(Debug)]
+enum Node {
+    And(Vec<Node>),
+    Or(Vec<Node>),
+    Not(Box<Node>),
+    /// 語・フレーズ・正規表現
+    Term(Regex),
+    Tag(String),
+    /// `[キー:値]` / `[キー]`（frontmatterのプロパティ。値は部分一致、大文字小文字は区別しない）
+    Prop(String, Option<String>),
+    Task(TaskFilter),
+    Due(DueFilter),
+    /// `priority:high` など（どれかに当てはまる。None は指定なし）
+    Priority(Vec<Option<crate::task::Priority>>),
+    In(Scope, Box<Node>),
+}
+
+impl Node {
+    fn any(&self, f: &dyn Fn(&Node) -> bool) -> bool {
+        f(self)
+            || match self {
+                Node::And(v) | Node::Or(v) => v.iter().any(|n| n.any(f)),
+                Node::Not(n) | Node::In(_, n) => n.any(f),
+                _ => false,
+            }
+    }
+
+    /// 一致した所に色を付ける語（除外の語と、ファイル名・パスの語は入れない）
+    fn marks<'a>(&'a self, out: &mut Vec<&'a Regex>) {
+        match self {
+            Node::Term(re) => out.push(re),
+            Node::And(v) | Node::Or(v) => v.iter().for_each(|n| n.marks(out)),
+            Node::In(Scope::File | Scope::Path, _) => {}
+            Node::In(_, n) => n.marks(out),
+            _ => {}
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 struct Query {
-    terms: Vec<Regex>,
-    tags: Vec<String>,
-    paths: Vec<String>,
-    task: Option<TaskFilter>,
-    due: Vec<DueFilter>,
-    /// `priority:high` など（どれかに当てはまる。None は指定なし）
-    priority: Vec<Option<crate::task::Priority>>,
-    /// `[キー:値]` / `[キー]`（frontmatterのプロパティ。値は部分一致、大文字小文字は区別しない）
-    props: Vec<(String, Option<String>)>,
+    /// 条件が無ければ None（`sort:` だけなら、すべてのノート）
+    root: Option<Node>,
     sort: Option<Sort>,
     limit: Option<usize>,
     /// 解釈できなかった条件（呼び出し側で知らせる）
@@ -147,18 +196,13 @@ struct Query {
 
 impl Query {
     fn is_empty(&self) -> bool {
-        self.terms.is_empty()
-            && self.tags.is_empty()
-            && self.paths.is_empty()
-            && self.task.is_none()
-            && self.due.is_empty()
-            && self.priority.is_empty()
-            && self.props.is_empty()
-            && self.sort.is_none()
+        self.root.is_none() && self.sort.is_none()
     }
 
     fn tasks_mode(&self) -> bool {
-        self.task.is_some() || !self.due.is_empty() || !self.priority.is_empty()
+        self.root.as_ref().is_some_and(|r| {
+            r.any(&|n| matches!(n, Node::Task(_) | Node::Due(_) | Node::Priority(_)))
+        })
     }
 }
 
@@ -189,105 +233,463 @@ fn parse_due(v: &str) -> Option<DueFilter> {
     })
 }
 
-/// 空白区切りのAND検索。`"フレーズ"`、`tag:名前`、`path:部分文字列` に加えて、
-/// `task:todo|done|any`、`due:overdue|today|week|none|any|<日付|<=日付|>日付|日付`、
-/// `priority:highest|high|medium|low|lowest|none`、
-/// `sort:score|name|path|mtime|due|priority`、`limit:件数` に対応。
+/// 検索条件を読む。空白区切りは「すべてに当てはまる」。
+///
+/// - `語`・`"フレーズ"`・`/正規表現/`、`-条件` で除外、`A OR B`、`( )` でまとめる
+/// - `tag:名前`、`[キー:値]`、`path:` `file:` `content:` `line:` `block:` `section:`（後ろに語か `( )`）
+/// - `task:todo|done|any`、`due:overdue|today|week|none|any|<日付|<=日付|>日付|日付`、
+///   `priority:highest|high|medium|low|lowest|none`
+/// - `sort:score|name|path|mtime|due|priority`、`limit:件数`（書く場所を問わず、全体に効く）
 fn parse_query(query: &str) -> Query {
-    let mut q = Query::default();
-    let mut tokens: Vec<String> = Vec::new();
-    let mut cur = String::new();
-    let mut quoted = false;
-    for c in query.chars() {
-        match c {
-            '"' => quoted = !quoted,
-            c if c.is_whitespace() && !quoted => {
-                if !cur.is_empty() {
-                    tokens.push(std::mem::take(&mut cur));
-                }
+    let mut p = QueryParser {
+        rest: query,
+        depth: 0,
+        q: Query::default(),
+    };
+    let root = p.any_of();
+    Query { root, ..p.q }
+}
+
+/// 大文字と小文字を区別しない、文字のとおりの一致
+fn literal(s: &str) -> Regex {
+    RegexBuilder::new(&regex::escape(s))
+        .case_insensitive(true)
+        .size_limit(usize::MAX)
+        .build()
+        .expect("escaped")
+}
+
+struct QueryParser<'a> {
+    rest: &'a str,
+    /// 開いているかっこの数
+    depth: usize,
+    q: Query,
+}
+
+impl QueryParser<'_> {
+    /// `A OR B OR …`
+    fn any_of(&mut self) -> Option<Node> {
+        let mut parts: Vec<Node> = Vec::new();
+        loop {
+            parts.extend(self.all_of());
+            if !self.eat_or() {
+                break;
             }
-            c => cur.push(c),
+        }
+        match parts.len() {
+            0 | 1 => parts.pop(),
+            _ => Some(Node::Or(parts)),
         }
     }
-    if !cur.is_empty() {
-        tokens.push(cur);
+
+    /// 空白で区切った条件（`OR`・閉じかっこ・最後まで）
+    fn all_of(&mut self) -> Option<Node> {
+        let mut parts: Vec<Node> = Vec::new();
+        loop {
+            self.rest = self.rest.trim_start();
+            if self.rest.is_empty() || self.closes() || self.at_or() {
+                break;
+            }
+            match self.one() {
+                // 並べた `priority:` は、どれかに当てはまればよい
+                Some(Node::Priority(p)) => {
+                    let found = parts.iter_mut().find_map(|n| match n {
+                        Node::Priority(v) => Some(v),
+                        _ => None,
+                    });
+                    match found {
+                        Some(v) => v.extend(p),
+                        None => parts.push(Node::Priority(p)),
+                    }
+                }
+                Some(n) => parts.push(n),
+                None => {}
+            }
+        }
+        match parts.len() {
+            0 | 1 => parts.pop(),
+            _ => Some(Node::And(parts)),
+        }
     }
-    for t in tokens {
-        if let Some(inner) = t.strip_prefix('[').and_then(|r| r.strip_suffix(']')) {
-            let (k, v) = match inner.split_once(':') {
-                Some((k, v)) => (
-                    k.trim(),
-                    Some(v.trim().to_lowercase()).filter(|v| !v.is_empty()),
-                ),
-                None => (inner.trim(), None),
-            };
-            if k.is_empty() {
-                q.errors.push(t.clone());
-            } else {
-                q.props.push((k.to_lowercase(), v));
+
+    fn closes(&self) -> bool {
+        self.depth > 0 && self.rest.starts_with(')')
+    }
+
+    fn at_or(&self) -> bool {
+        self.rest
+            .strip_prefix("OR")
+            .is_some_and(|r| r.is_empty() || r.starts_with([' ', '\t', '\n', '\u{3000}', '(', ')']))
+    }
+
+    fn eat_or(&mut self) -> bool {
+        self.rest = self.rest.trim_start();
+        let found = self.at_or();
+        if found {
+            self.rest = &self.rest[2..];
+        }
+        found
+    }
+
+    /// 1つの条件（`-` の付いたものを含む）
+    fn one(&mut self) -> Option<Node> {
+        if let Some(r) = self.rest.strip_prefix('-') {
+            if !r.is_empty() && !r.starts_with(char::is_whitespace) {
+                self.rest = r;
+                return self.one().map(|n| Node::Not(Box::new(n)));
             }
-        } else if let Some(tag) = t.strip_prefix("tag:") {
+        }
+        for (key, scope) in [
+            ("file:", Scope::File),
+            ("path:", Scope::Path),
+            ("content:", Scope::Content),
+            ("line:", Scope::Line),
+            ("block:", Scope::Block),
+            ("section:", Scope::Section),
+        ] {
+            if let Some(r) = self.rest.strip_prefix(key) {
+                self.rest = r;
+                return self.value().map(|n| Node::In(scope, Box::new(n)));
+            }
+        }
+        if self.rest.starts_with('[') {
+            if let Some(end) = self.rest.find(']') {
+                let inner = self.rest[1..end].replace('"', "");
+                let after = &self.rest[end + 1..];
+                // `[a]b` のような、後ろに文字が続くものは、ただの語とみなす
+                if after.is_empty() || after.starts_with(|c: char| c.is_whitespace() || c == ')') {
+                    self.rest = after;
+                    return self.prop(&inner);
+                }
+            }
+        }
+        self.value_or_condition()
+    }
+
+    fn prop(&mut self, inner: &str) -> Option<Node> {
+        let (k, v) = match inner.split_once(':') {
+            Some((k, v)) => (
+                k.trim(),
+                Some(v.trim().to_lowercase()).filter(|v| !v.is_empty()),
+            ),
+            None => (inner.trim(), None),
+        };
+        if k.is_empty() {
+            self.q.errors.push(format!("[{inner}]"));
+            return None;
+        }
+        Some(Node::Prop(k.to_lowercase(), v))
+    }
+
+    /// `file:` などの後ろ: 語・フレーズ・正規表現・かっこ
+    fn value(&mut self) -> Option<Node> {
+        if self.rest.starts_with('(') {
+            return self.group();
+        }
+        if let Some(found) = self.regex() {
+            return found;
+        }
+        let word = self.word();
+        (!word.is_empty()).then(|| Node::Term(literal(&word)))
+    }
+
+    fn group(&mut self) -> Option<Node> {
+        self.rest = &self.rest[1..];
+        self.depth += 1;
+        let inner = self.any_of();
+        self.depth -= 1;
+        match self.rest.strip_prefix(')') {
+            Some(r) => self.rest = r,
+            None => self.q.errors.push("閉じていない (".into()),
+        }
+        inner
+    }
+
+    /// `/正規表現/`。その形でなければ None、書き間違いなら Some(None)
+    fn regex(&mut self) -> Option<Option<Node>> {
+        let body = self.rest.strip_prefix('/')?;
+        let mut escaped = false;
+        let end = body.char_indices().find_map(|(i, c)| {
+            let after = &body[i + c.len_utf8()..];
+            let ends = c == '/'
+                && !escaped
+                && (after.is_empty()
+                    || after.starts_with(|c: char| c.is_whitespace())
+                    || (self.depth > 0 && after.starts_with(')')));
+            escaped = c == '\\' && !escaped;
+            ends.then_some(i)
+        })?;
+        if end == 0 {
+            return None;
+        }
+        let src = body[..end].replace("\\/", "/");
+        self.rest = &body[end + 1..];
+        let re = RegexBuilder::new(&src)
+            .case_insensitive(true)
+            .multi_line(true)
+            .build();
+        Some(match re {
+            Ok(re) => Some(Node::Term(re)),
+            Err(_) => {
+                self.q.errors.push(format!("/{src}/"));
+                None
+            }
+        })
+    }
+
+    /// 空白か、外側の閉じかっこまで。`"` で囲んだ中の空白とかっこは語に含める
+    fn word(&mut self) -> String {
+        let mut out = String::new();
+        let mut quoted = false;
+        // 語の中のかっこ（`f(x)` など）は、対になっている分を語に含める
+        let mut inner = 0;
+        let mut end = self.rest.len();
+        for (i, c) in self.rest.char_indices() {
+            match c {
+                '"' => {
+                    quoted = !quoted;
+                    continue;
+                }
+                c if c.is_whitespace() && !quoted => {
+                    end = i;
+                    break;
+                }
+                '(' if !quoted => inner += 1,
+                ')' if !quoted && inner > 0 => inner -= 1,
+                ')' if !quoted && self.depth > 0 => {
+                    end = i;
+                    break;
+                }
+                _ => {}
+            }
+            out.push(c);
+        }
+        self.rest = &self.rest[end..];
+        out
+    }
+
+    fn value_or_condition(&mut self) -> Option<Node> {
+        let first = self.rest.chars().next()?;
+        if matches!(first, '(' | '/' | '"') {
+            return self.value();
+        }
+        let t = self.word();
+        if let Some(tag) = t.strip_prefix("tag:") {
             let tag = tag.trim_start_matches('#').to_lowercase();
-            if !tag.is_empty() {
-                q.tags.push(tag);
-            }
-        } else if let Some(p) = t.strip_prefix("path:") {
-            if !p.is_empty() {
-                q.paths.push(p.to_lowercase());
-            }
-        } else if let Some(v) = t.strip_prefix("task:") {
-            match v {
-                "todo" | "open" | "" => q.task = Some(TaskFilter::Todo),
-                "done" => q.task = Some(TaskFilter::Done),
-                "any" | "all" => q.task = Some(TaskFilter::Any),
-                _ => q.errors.push(t.clone()),
-            }
-        } else if let Some(v) = t.strip_prefix("due:") {
-            match parse_due(v) {
-                Some(d) => q.due.push(d),
-                None => q.errors.push(t.clone()),
-            }
-        } else if let Some(v) = t.strip_prefix("priority:") {
+            return (!tag.is_empty()).then_some(Node::Tag(tag));
+        }
+        let mut bad = || {
+            self.q.errors.push(t.clone());
+            None
+        };
+        if let Some(v) = t.strip_prefix("task:") {
+            return match v {
+                "todo" | "open" | "" => Some(Node::Task(TaskFilter::Todo)),
+                "done" => Some(Node::Task(TaskFilter::Done)),
+                "any" | "all" => Some(Node::Task(TaskFilter::Any)),
+                _ => bad(),
+            };
+        }
+        if let Some(v) = t.strip_prefix("due:") {
+            return match parse_due(v) {
+                Some(d) => Some(Node::Due(d)),
+                None => bad(),
+            };
+        }
+        if let Some(v) = t.strip_prefix("priority:") {
             use crate::task::Priority;
             let p = match v {
-                "highest" | "最高" => Some(Some(Priority::Highest)),
-                "high" | "高" => Some(Some(Priority::High)),
-                "medium" | "中" => Some(Some(Priority::Medium)),
-                "low" | "低" => Some(Some(Priority::Low)),
-                "lowest" | "最低" => Some(Some(Priority::Lowest)),
-                "none" | "なし" => Some(None),
-                _ => None,
+                "highest" | "最高" => Some(Priority::Highest),
+                "high" | "高" => Some(Priority::High),
+                "medium" | "中" => Some(Priority::Medium),
+                "low" | "低" => Some(Priority::Low),
+                "lowest" | "最低" => Some(Priority::Lowest),
+                "none" | "なし" => None,
+                _ => return bad(),
             };
-            match p {
-                Some(p) => q.priority.push(p),
-                None => q.errors.push(t.clone()),
-            }
-        } else if let Some(v) = t.strip_prefix("sort:") {
-            q.sort = Some(match v {
+            return Some(Node::Priority(vec![p]));
+        }
+        if let Some(v) = t.strip_prefix("sort:") {
+            self.q.sort = Some(match v {
                 "score" => Sort::Score,
                 "name" => Sort::Name,
                 "path" => Sort::Path,
                 "mtime" | "modified" | "updated" => Sort::Mtime,
                 "due" => Sort::Due,
                 "priority" => Sort::Priority,
-                _ => {
-                    q.errors.push(t.clone());
-                    continue;
-                }
+                _ => return bad(),
             });
-        } else if let Some(v) = t.strip_prefix("limit:") {
+            return None;
+        }
+        if let Some(v) = t.strip_prefix("limit:") {
             match v.parse() {
-                Ok(n) => q.limit = Some(n),
-                Err(_) => q.errors.push(t.clone()),
+                Ok(n) => self.q.limit = Some(n),
+                Err(_) => return bad(),
             }
-        } else if let Ok(re) = RegexBuilder::new(&regex::escape(&t))
-            .case_insensitive(true)
-            .build()
-        {
-            q.terms.push(re);
+            return None;
+        }
+        (!t.is_empty()).then(|| Node::Term(literal(&t)))
+    }
+}
+
+/// 条件を当てはめる相手
+#[derive(Clone, Copy)]
+struct Target<'a> {
+    note: &'a crate::vault::Note,
+    /// 語を探す文
+    text: &'a str,
+    /// ノート全体を見ているか（語はノートの名前にも当たり、タグは索引を使う）
+    whole: bool,
+    /// タスクの条件を当てはめるタスク
+    task: Option<&'a Task>,
+    today: NaiveDate,
+}
+
+fn has_tag(tags: &[String], want: &str) -> bool {
+    // `tag:a` は子タグ `a/b` にも一致させる
+    tags.iter().any(|t| {
+        let t = t.to_lowercase();
+        t == want || t.strip_prefix(want).is_some_and(|r| r.starts_with('/'))
+    })
+}
+
+fn has_prop(text: &str, key: &str, want: Option<&str>) -> bool {
+    let props = crate::props::read(text).unwrap_or_default();
+    props.iter().any(|p| {
+        if p.key.to_lowercase() != key {
+            return false;
+        }
+        let Some(want) = want else { return true };
+        match &p.value {
+            crate::props::Value::Text(t) => t.to_lowercase().contains(want),
+            crate::props::Value::List(items) => {
+                items.iter().any(|i| i.to_lowercase().contains(want))
+            }
+            crate::props::Value::Raw(r) => r.to_lowercase().contains(want),
+        }
+    })
+}
+
+/// `line:` などの対象ごとの、行の範囲（0始まり）
+fn parts(scope: Scope, note: &crate::vault::Note) -> Vec<std::ops::Range<usize>> {
+    let count = note.text.lines().count();
+    match scope {
+        Scope::Line => (0..count).map(|i| i..i + 1).collect(),
+        Scope::Block => crate::block::blocks(&note.text)
+            .into_iter()
+            .map(|b| b.lines)
+            .collect(),
+        _ => {
+            let mut cuts: Vec<usize> = vec![0];
+            cuts.extend(note.parsed.headings.iter().map(|h| h.line));
+            cuts.push(count);
+            cuts.dedup();
+            cuts.windows(2).map(|w| w[0]..w[1]).collect()
         }
     }
-    q
+}
+
+/// 行の範囲を、本文の一部として取り出すための、行の先頭のバイト位置（最後に本文の長さ）
+fn line_starts(text: &str) -> Vec<usize> {
+    let mut at = 0;
+    let mut out = vec![0];
+    for l in text.split_inclusive('\n') {
+        at += l.len();
+        out.push(at);
+    }
+    out
+}
+
+impl Node {
+    /// 当てはまれば点数（一致した語の数。名前への一致は重く数える）
+    fn eval(&self, t: Target) -> Option<u32> {
+        let yes = |ok: bool| ok.then_some(0);
+        match self {
+            Node::And(v) => v.iter().try_fold(0, |sum, n| Some(sum + n.eval(t)?)),
+            Node::Or(v) => v.iter().filter_map(|n| n.eval(t)).reduce(|a, b| a + b),
+            Node::Not(n) => yes(n.eval(t).is_none()),
+            Node::Term(re) => {
+                let in_name = t.whole && re.is_match(&t.note.name);
+                let count = re.find_iter(t.text).take(50).count() as u32;
+                (in_name || count > 0).then_some(count + if in_name { 100 } else { 0 })
+            }
+            Node::Tag(want) => yes(if t.whole || t.task.is_some() {
+                has_tag(&t.note.parsed.tags, want)
+            } else {
+                has_tag(&crate::parse::parse(t.text).tags, want)
+            }),
+            Node::Prop(key, want) => yes(has_prop(&t.note.text, key, want.as_deref())),
+            Node::Task(f) => yes(t.task.is_some_and(|task| match f {
+                TaskFilter::Todo => !task.done(),
+                TaskFilter::Done => task.done(),
+                TaskFilter::Any => true,
+            })),
+            Node::Due(f) => yes(t.task.is_some_and(|task| due_matches(*f, task, t.today))),
+            Node::Priority(p) => yes(t.task.is_some_and(|task| p.contains(&task.priority))),
+            Node::In(scope, n) => {
+                let on = |text| Target {
+                    text,
+                    whole: false,
+                    ..t
+                };
+                match scope {
+                    Scope::File => n.eval(on(crate::vault::file_name(&t.note.path))),
+                    Scope::Path => n.eval(on(&t.note.path)),
+                    // タスクを探しているときは、そのタスクの文
+                    Scope::Content => n.eval(on(t.text)),
+                    Scope::Line if t.task.is_some() => n.eval(on(t.text)),
+                    _ => {
+                        let starts = line_starts(&t.note.text);
+                        parts(*scope, t.note)
+                            .into_iter()
+                            .filter(|r| t.task.is_none_or(|task| r.contains(&task.line)))
+                            .filter_map(|r| {
+                                n.eval(on(&t.note.text[starts[r.start]..starts[r.end]]))
+                            })
+                            .reduce(|a, b| a + b)
+                    }
+                }
+            }
+        }
+    }
+
+    /// 結果に見せる行を集める。`range` は見る行の範囲
+    fn hit_lines(
+        &self,
+        t: Target,
+        lines: &[&str],
+        range: std::ops::Range<usize>,
+        out: &mut std::collections::BTreeSet<usize>,
+    ) {
+        match self {
+            Node::And(v) | Node::Or(v) => {
+                for n in v {
+                    n.hit_lines(t, lines, range.clone(), out);
+                }
+            }
+            Node::Term(re) => out.extend(range.filter(|&i| re.is_match(lines[i]))),
+            Node::In(Scope::Content, n) => n.hit_lines(t, lines, range, out),
+            Node::In(scope @ (Scope::Line | Scope::Block | Scope::Section), n) => {
+                let starts = line_starts(&t.note.text);
+                for r in parts(*scope, t.note) {
+                    let part = Target {
+                        text: &t.note.text[starts[r.start]..starts[r.end]],
+                        whole: false,
+                        ..t
+                    };
+                    if n.eval(part).is_none() {
+                        continue;
+                    }
+                    if *scope == Scope::Line {
+                        out.insert(r.start);
+                    } else {
+                        n.hit_lines(part, lines, r, out);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 /// 見つかったタスク。
@@ -330,61 +732,24 @@ pub fn run_query(vault: &Vault, query: &str, today: NaiveDate) -> QueryResult {
     if q.is_empty() {
         return QueryResult::Notes(Vec::new());
     }
-    let notes: Vec<_> = vault
-        .notes()
-        .filter(|note| {
-            let lower_path = note.path.to_lowercase();
-            if !q.paths.iter().all(|p| lower_path.contains(p)) {
-                return false;
-            }
-            if !q.props.is_empty() {
-                let props = crate::props::read(&note.text).unwrap_or_default();
-                let ok = q.props.iter().all(|(key, want)| {
-                    props.iter().any(|p| {
-                        if p.key.to_lowercase() != *key {
-                            return false;
-                        }
-                        let Some(want) = want else { return true };
-                        match &p.value {
-                            crate::props::Value::Text(t) => t.to_lowercase().contains(want),
-                            crate::props::Value::List(items) => {
-                                items.iter().any(|i| i.to_lowercase().contains(want))
-                            }
-                            crate::props::Value::Raw(r) => r.to_lowercase().contains(want),
-                        }
-                    })
-                });
-                if !ok {
-                    return false;
-                }
-            }
-            // `tag:a` は子タグ `a/b` にも一致させる
-            q.tags.iter().all(|want| {
-                note.parsed.tags.iter().any(|t| {
-                    let t = t.to_lowercase();
-                    t == *want
-                        || t.strip_prefix(want.as_str())
-                            .is_some_and(|r| r.starts_with('/'))
-                })
-            })
-        })
-        .collect();
+    let notes: Vec<_> = vault.notes().collect();
 
     if q.tasks_mode() {
-        let filter = q.task.unwrap_or(TaskFilter::Todo);
+        let root = q.root.as_ref().expect("has a task condition");
+        // `task:` が無ければ、未完了のものだけ
+        let any_status = root.any(&|n| matches!(n, Node::Task(_)));
         let mut hits: Vec<(u64, TaskHit)> = notes
-            .iter()
-            .flat_map(|note| {
-                note.parsed.tasks.iter().filter_map(|task| {
-                    let status_ok = match filter {
-                        TaskFilter::Todo => !task.done(),
-                        TaskFilter::Done => task.done(),
-                        TaskFilter::Any => true,
+            .par_iter()
+            .flat_map_iter(|note| {
+                note.parsed.tasks.iter().filter_map(move |task| {
+                    let target = Target {
+                        note,
+                        text: &task.text,
+                        whole: false,
+                        task: Some(task),
+                        today,
                     };
-                    let ok = status_ok
-                        && q.due.iter().all(|f| due_matches(*f, task, today))
-                        && (q.priority.is_empty() || q.priority.contains(&task.priority))
-                        && q.terms.iter().all(|re| re.is_match(&task.text));
+                    let ok = (any_status || !task.done()) && root.eval(target).is_some();
                     ok.then(|| {
                         let hit = TaskHit {
                             path: note.path.clone(),
@@ -434,32 +799,36 @@ pub fn run_query(vault: &Vault, query: &str, today: NaiveDate) -> QueryResult {
         return QueryResult::Tasks(hits);
     }
 
+    let mut marks = Vec::new();
+    if let Some(root) = &q.root {
+        root.marks(&mut marks);
+    }
     let mut hits: Vec<(u64, String, NoteHit)> = notes
         .par_iter()
         .filter_map(|note| {
-            let mut score = 1u32;
-            for re in &q.terms {
-                let in_name = re.is_match(&note.name);
-                let count = re.find_iter(&note.text).take(50).count() as u32;
-                if !in_name && count == 0 {
-                    return None;
-                }
-                score += count + if in_name { 100 } else { 0 };
-            }
+            let target = Target {
+                note,
+                text: &note.text,
+                whole: true,
+                task: None,
+                today,
+            };
+            let mut score = 1;
             let mut lines = Vec::new();
-            if !q.terms.is_empty() {
-                for (i, line) in note.text.lines().enumerate() {
-                    if q.terms.iter().any(|re| re.is_match(line)) {
-                        let text = line.trim().to_string();
-                        lines.push(LineHit {
+            if let Some(root) = &q.root {
+                score += root.eval(target)?;
+                if !marks.is_empty() {
+                    let all: Vec<&str> = note.text.lines().collect();
+                    let mut found = std::collections::BTreeSet::new();
+                    root.hit_lines(target, &all, 0..all.len(), &mut found);
+                    lines.extend(found.into_iter().take(MAX_LINES_PER_NOTE).map(|i| {
+                        let text = all[i].trim().to_string();
+                        LineHit {
                             line: i,
-                            matches: match_ranges(&text, &q.terms),
+                            matches: match_ranges(&text, &marks),
                             text,
-                        });
-                        if lines.len() >= MAX_LINES_PER_NOTE {
-                            break;
                         }
-                    }
+                    }));
                 }
             }
             let hit = NoteHit {
@@ -662,9 +1031,66 @@ mod tests {
         assert_eq!(
             match_ranges(
                 "abcd",
-                &[Regex::new("abc").unwrap(), Regex::new("cd").unwrap()]
+                &[&Regex::new("abc").unwrap(), &Regex::new("cd").unwrap()]
             ),
             [(0, 4)]
         );
+    }
+
+    #[test]
+    fn boolean_queries() {
+        let dir = tempfile::tempdir().unwrap();
+        for (p, t) in [
+            ("犬.md", "# 一\n犬と猫\n鳥 #動物\n# 二\n魚は f(x) です\n"),
+            ("b/猫.md", "犬\n\n猫\n魚\n"),
+            ("c.md", "鳥 2026-01-05\n- [ ] 魚を買う\n"),
+        ] {
+            let abs = dir.path().join(p);
+            fs::create_dir_all(abs.parent().unwrap()).unwrap();
+            fs::write(abs, t).unwrap();
+        }
+        let v = Vault::open(dir.path()).unwrap();
+        let paths = |q: &str| {
+            assert!(query_errors(q).is_empty(), "{q}");
+            let mut p: Vec<_> = search(&v, q, 10).into_iter().map(|h| h.path).collect();
+            p.sort();
+            p
+        };
+        assert_eq!(paths("魚 -猫"), ["c.md"]);
+        assert_eq!(paths("猫 OR 鳥"), ["b/猫.md", "c.md", "犬.md"]);
+        assert_eq!(paths("(猫 OR 鳥) -tag:動物"), ["b/猫.md", "c.md"]);
+        assert_eq!(paths("魚 -(猫 OR 買う)"), Vec::<String>::new());
+        assert_eq!(paths("鳥 OR 犬 -鳥"), ["b/猫.md", "c.md", "犬.md"]);
+        assert_eq!(paths(r"/\d{4}-\d\d/"), ["c.md"]);
+        assert_eq!(paths("/^魚/"), ["b/猫.md", "犬.md"]);
+        assert_eq!(paths("-/魚/ OR file:c"), ["c.md"]);
+        assert_eq!(paths("file:猫"), ["b/猫.md"]);
+        assert_eq!(paths("content:猫 -path:b"), ["犬.md"]);
+        assert_eq!(paths("line:(犬 猫)"), ["犬.md"]);
+        assert_eq!(paths("line:(鳥 tag:動物)"), ["犬.md"]);
+        assert_eq!(paths("block:(猫 魚)"), ["b/猫.md"]);
+        assert_eq!(paths("section:(犬 魚)"), ["b/猫.md"]);
+        assert_eq!(paths("section:(犬 鳥)"), ["犬.md"]);
+        // 語の中のかっこと、引用符の中の記号は、文字のまま
+        assert_eq!(paths("f(x)"), ["犬.md"]);
+        assert_eq!(paths("(f(x) 魚)"), ["犬.md"]);
+        assert_eq!(paths("\"OR\""), Vec::<String>::new());
+        assert_eq!(paths("\"と猫\""), ["犬.md"]);
+        // 除外した語には色を付けない。`line:` は、当てはまった行だけ
+        let hits = search(&v, "犬 -買う", 10);
+        assert!(hits.iter().all(|h| !h.lines.is_empty()));
+        let hits = search(&v, "line:(犬 猫)", 10);
+        assert_eq!(hits[0].lines.len(), 1);
+        assert_eq!(hits[0].lines[0].matches.len(), 2);
+        // タスク
+        assert_eq!(paths("task:todo -鳥"), ["c.md"]);
+        assert_eq!(paths("-task:done file:c"), ["c.md"]);
+        assert_eq!(paths("task:todo section:鳥"), ["c.md"]);
+        assert!(paths("task:todo file:猫").is_empty());
+        // 書き間違いは知らせて、残りで探す
+        assert_eq!(query_errors("(猫"), ["閉じていない ("]);
+        assert_eq!(query_errors("/(/ 猫"), ["/(/"]);
+        assert_eq!(search(&v, "OR 猫 OR", 10).len(), 2);
+        assert_eq!(search(&v, "() 猫", 10).len(), 2);
     }
 }

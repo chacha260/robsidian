@@ -38,7 +38,7 @@ enum Cmd {
         #[arg(short = 'n', long, default_value_t = 20)]
         limit: usize,
     },
-    /// 全文検索（空白区切りAND、"フレーズ"、tag:名前、path:文字列）
+    /// 全文検索（空白区切りAND、OR、-除外、( )、"フレーズ"、/正規表現/、tag:名前、file:文字列、line:(…) など）
     Search {
         query: Vec<String>,
         #[arg(short = 'n', long, default_value_t = 50)]
@@ -307,8 +307,48 @@ fn print_query(vault: &Vault, query: &str, out: &mut Out) -> Result<()> {
     Ok(())
 }
 
+/// 検索条件の `-語`（除外）が、オプションと間違われないようにする目印
+const EXCLUDE: char = '\u{1}';
+
+/// `rob search 魚 -猫` の `-猫` を、そのまま検索条件として渡す。決まったオプション（`-n` など）と
+/// `--` で始まるもの、`--` より後ろには触らない
+fn keep_exclusions(args: Vec<std::ffi::OsString>) -> Vec<std::ffi::OsString> {
+    let mut command = false;
+    let mut raw = false;
+    args.into_iter()
+        .map(|a| {
+            let Some(s) = a.to_str() else { return a };
+            command |= matches!(s, "search" | "query" | "tasks");
+            raw |= s == "--";
+            let option = s.starts_with("--")
+                || matches!(s, "-" | "-n" | "-v" | "-h" | "-a" | "-V")
+                || s.strip_prefix("-n")
+                    .is_some_and(|r| r.trim_start_matches('=').parse::<usize>().is_ok());
+            if command && !raw && s.starts_with('-') && !option {
+                return format!("{EXCLUDE}{s}").into();
+            }
+            a
+        })
+        .collect()
+}
+
+/// 検索条件の引数を1つにつなげる
+fn join_query(query: &[String]) -> String {
+    query.join(" ").replace(EXCLUDE, "")
+}
+
+/// タスクの状態の条件を足す。条件に `task:` があれば、それに任せる
+fn task_query(status: &str, query: &str) -> String {
+    if query.contains("task:") {
+        query.to_string()
+    } else {
+        // `A OR B` も、まとめて絞り込みにかける
+        format!("{status} ({query})")
+    }
+}
+
 fn main() {
-    let cli = Cli::parse();
+    let cli = Cli::parse_from(keep_exclusions(std::env::args_os().collect()));
     if let Err(e) = run(cli) {
         // `rob list | head` のようにパイプ先が先に閉じたのはエラー扱いしない
         if e.downcast_ref::<std::io::Error>()
@@ -332,7 +372,11 @@ fn run(cli: Cli) -> Result<()> {
         Cmd::List => out.lines(vault.notes().map(|n| &n.path))?,
         Cmd::Find { query, limit } => out.lines(search::fuzzy(&vault, &query, limit))?,
         Cmd::Search { query, limit } => {
-            let hits = search::search(&vault, &query.join(" "), limit);
+            let query = join_query(&query);
+            for e in search::query_errors(&query) {
+                eprintln!("rob: 解釈できない条件を無視しました: {e}");
+            }
+            let hits = search::search(&vault, &query, limit);
             if out.json {
                 out.value(&serde_json::to_value(&hits)?)?;
             } else {
@@ -417,10 +461,10 @@ fn run(cli: Cli) -> Result<()> {
             } else {
                 "task:todo"
             };
-            let q = format!("{status} {}", query.join(" "));
+            let q = task_query(status, &join_query(&query));
             print_query(&vault, &q, &mut out)?;
         }
-        Cmd::Query { query } => print_query(&vault, &query.join(" "), &mut out)?,
+        Cmd::Query { query } => print_query(&vault, &join_query(&query), &mut out)?,
         Cmd::Links { note } => {
             let rel = note_arg(&vault, &note)?;
             let links = vault.outgoing(&rel);
@@ -860,4 +904,32 @@ fn snapshot_message() -> String {
         "スナップショット {}",
         chrono::Local::now().format("%Y-%m-%d %H:%M")
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exclusions_are_not_options() {
+        let query = |args: &[&str]| {
+            let args = args.iter().map(Into::into).collect();
+            let cli = Cli::try_parse_from(keep_exclusions(args)).unwrap();
+            match cli.cmd {
+                Cmd::Search { query, limit } => (join_query(&query), limit),
+                _ => panic!(),
+            }
+        };
+        assert_eq!(
+            query(&["rob", "search", "魚", "-猫"]),
+            ("魚 -猫".into(), 50)
+        );
+        assert_eq!(
+            query(&["rob", "search", "-猫", "-n", "3", "魚"]),
+            ("-猫 魚".into(), 3)
+        );
+        assert_eq!(query(&["rob", "search", "魚", "-n3"]), ("魚".into(), 3));
+        assert_eq!(task_query("task:todo", "a OR b"), "task:todo (a OR b)");
+        assert_eq!(task_query("task:todo", "task:done"), "task:done");
+    }
 }

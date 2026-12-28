@@ -10,8 +10,17 @@ const MAX_RECENT: usize = 30;
 pub struct Workspace {
     pub bookmarks: Vec<String>,
     pub recent: Vec<String>,
+    /// 名前を付けて残した検索
+    pub searches: Vec<SavedSearch>,
     /// 名前を付けて保存した配置（Obsidian のワークスペース）
     pub layouts: std::collections::BTreeMap<String, Layout>,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SavedSearch {
+    pub name: String,
+    pub query: String,
 }
 
 /// タブと分割の配置
@@ -61,6 +70,17 @@ impl Workspace {
         } else {
             self.bookmarks.push(path.to_string());
             true
+        }
+    }
+
+    /// 検索を残す。同じ名前があれば、その条件を置き換える
+    pub fn save_search(&mut self, name: &str, query: &str) {
+        match self.searches.iter_mut().find(|s| s.name == name) {
+            Some(s) => s.query = query.to_string(),
+            None => self.searches.push(SavedSearch {
+                name: name.to_string(),
+                query: query.to_string(),
+            }),
         }
     }
 

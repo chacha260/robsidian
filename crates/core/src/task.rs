@@ -107,6 +107,8 @@ const SIGNIFIERS: [&str; 11] = [
 
 /// 本文から期日・完了日・優先度・繰り返しを取り出す
 pub fn meta(body: &str) -> Meta {
+    // 行の終わりの `^id`（ブロックの目印）は、文にも繰り返しの規則にも入れない
+    let body = without_id(body).0;
     let (mut text, due) = split_due(body);
     let mut m = Meta {
         due,
@@ -145,6 +147,12 @@ pub fn meta(body: &str) -> Meta {
     }
     m.text = text.split_whitespace().collect::<Vec<_>>().join(" ");
     m
+}
+
+/// 行を、本体と、行の終わりの ` ^id`（ブロックの目印）に分ける
+fn without_id(line: &str) -> (&str, &str) {
+    let line = line.trim_end();
+    line.split_at(crate::block::trailing_id(line).map_or(line.len(), |(at, _)| at))
 }
 
 /// 繰り返しの規則（`every day` / `every 2 weeks` / `every month` / `every monday` など）で、
@@ -285,8 +293,14 @@ pub fn toggle_on(text: &str, n: usize, today: NaiveDate) -> Option<String> {
     let mut out = text.to_string();
     if status == ' ' {
         // 完了にする: 状態の文字を x にして、行末に完了日
-        let mut done = format!("{}x{}", &line[..at], &line_end[at + status.len_utf8()..]);
-        done.push_str(&format!(" ✅ {}", today.format("%Y-%m-%d")));
+        // （`^id` は行の終わりに無いと効かないので、その手前に）
+        let (kept, id) = without_id(line_end);
+        let done = format!(
+            "{}x{} ✅ {}{id}",
+            &line[..at],
+            &kept[at + status.len_utf8()..],
+            today.format("%Y-%m-%d")
+        );
         let mut replacement = done;
         let m = meta(body);
         if let Some(rule) = &m.recurrence {
@@ -333,7 +347,8 @@ fn next_task(
         Some(i) => format!("{}[ ]{}", &head[..i], &head[i + 3..]),
         None => head.to_string(),
     };
-    let mut body = line[body_start..].trim_end().to_string();
+    // `^id` は、完了した方に残す（同じ id が2つにならないように）
+    let mut body = without_id(&line[body_start..]).0.to_string();
     // 日付を書き換える（📅 ⏳ 🛫 と due: などの後ろの日付）
     for key in ["📅", "⏳", "🛫", "[due::", "due::", "due:"] {
         if let Some(i) = body.find(key) {
@@ -465,5 +480,25 @@ mod tests {
         assert!(toggle_on(t, 0, today)
             .unwrap()
             .starts_with("- [ ] 散髪 🔁 every 4 weeks when done 📅 2026-02-07\n"));
+    }
+
+    #[test]
+    fn block_ids_stay_at_the_end() {
+        let today = NaiveDate::from_ymd_opt(2026, 1, 10).unwrap();
+        let line = "- [ ] 掃除 🔁 every day 📅 2026-01-10 ^t1";
+        let done = toggle_on(line, 0, today).unwrap();
+        assert_eq!(
+            done,
+            "- [ ] 掃除 🔁 every day 📅 2026-01-11\n- [x] 掃除 🔁 every day 📅 2026-01-10 ✅ 2026-01-10 ^t1"
+        );
+        assert_eq!(
+            toggle_on(&done, 1, today).unwrap().lines().last(),
+            Some(line)
+        );
+        assert_eq!(meta("掃除 🔁 every day ^t1").text, "掃除");
+        assert_eq!(
+            meta("掃除 🔁 every day ^t1").recurrence.as_deref(),
+            Some("every day")
+        );
     }
 }

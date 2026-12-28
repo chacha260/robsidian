@@ -23,7 +23,7 @@ use egui_commonmark::{CommonMarkCache, CommonMarkViewer};
 use notify::Watcher as _;
 use robsidian_core::usercmd::{self, Input, Output, UserCommand};
 use robsidian_core::vault::{file_name, is_note_path, parent_dir};
-use robsidian_core::{parse, search, Heading, Mention, NoteHit, Vault};
+use robsidian_core::{block, parse, search, Heading, Mention, NoteHit, Vault};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::mpsc;
@@ -305,6 +305,15 @@ enum Action {
         target: String,
         from: String,
     },
+    /// 残した検索を消す（番号）
+    RemoveSearch(usize),
+    /// ブロック（最初の行, 文）に `^id` を付ける
+    MarkBlock {
+        path: String,
+        line: usize,
+        text: String,
+        id: String,
+    },
     /// タブ（パス）を、元のペインから、そのペインの、そのタブの前（無ければ最後）に移す
     MoveTab(String, usize, usize, Option<String>),
     /// タブ（パス）を、元のペインから、そのペインの右（下）に落として新しいペインを作る
@@ -386,6 +395,11 @@ enum Dialog {
     },
     SaveLayout {
         name: String,
+    },
+    /// 検索の条件に名前を付けて残す
+    SaveSearch {
+        name: String,
+        query: String,
     },
     /// UTF-8 でないノートを変換する
     ToUtf8 {
@@ -601,6 +615,109 @@ struct CompletionItem {
     insert: String,
     /// 横に薄く見せる説明（リンクの補完ではノートのパス）
     detail: String,
+    /// 選んだら `^id` を付けるブロック（ノートのパス, 最初の行, 文）。`insert` の後ろに新しい id を足す
+    mark: Option<(String, usize, String)>,
+}
+
+/// `[[ノート#^` の補完の候補。`here` は、いま書いている行（そのブロックは出さない）
+fn block_items(
+    text: &str,
+    path: &str,
+    note: &str,
+    want: &str,
+    here: Option<usize>,
+) -> Vec<CompletionItem> {
+    block::blocks(text)
+        .into_iter()
+        .filter(|b| here.is_none_or(|l| !b.lines.contains(&l)))
+        .filter(|b| {
+            b.text.to_lowercase().contains(want)
+                || b.id
+                    .as_ref()
+                    .is_some_and(|i| i.to_lowercase().contains(want))
+        })
+        .take(12)
+        .map(|b| {
+            let mut label: String = b.text.chars().take(48).collect();
+            if label.len() < b.text.len() {
+                label.push('…');
+            }
+            CompletionItem {
+                label,
+                insert: format!("{note}#^{}", b.id.as_deref().unwrap_or("")),
+                detail: match &b.id {
+                    Some(id) => format!("^{id}"),
+                    None => "選ぶと、このブロックの終わりに目印（^id）を付けます".into(),
+                },
+                mark: b
+                    .id
+                    .is_none()
+                    .then(|| (path.to_string(), b.lines.start, b.text.clone())),
+            }
+        })
+        .collect()
+}
+
+/// 検索欄が空のときに見せるもの: 残した検索と、条件の書き方
+fn saved_searches(
+    ui: &mut egui::Ui,
+    searches: &[workspace::SavedSearch],
+    actions: &mut Vec<Action>,
+) {
+    if !searches.is_empty() {
+        ui.add_space(4.0);
+        ui.weak("残した検索");
+        for (i, s) in searches.iter().enumerate() {
+            let row = ui.selectable_label(false, &s.name).on_hover_text(&s.query);
+            if row.clicked() {
+                actions.push(Action::Search(s.query.clone()));
+            }
+            row.context_menu(|ui| {
+                if ui.button("条件や名前を変えて残す…").clicked() {
+                    actions.push(Action::Dialog(Dialog::SaveSearch {
+                        name: s.name.clone(),
+                        query: s.query.clone(),
+                    }));
+                }
+                if ui.button("消す").clicked() {
+                    actions.push(Action::RemoveSearch(i));
+                }
+            });
+        }
+    }
+    ui.add_space(8.0);
+    ui.weak("書き方（押すと欄に入ります）");
+    for (example, about) in [
+        ("りんご みかん", "どちらも含む"),
+        ("りんご OR みかん", "どちらかを含む"),
+        ("りんご -みかん", "みかんを含まない"),
+        ("\"赤い りんご\"", "この並びのまま"),
+        (
+            "line:(赤 りんご)",
+            "同じ行にある（section: は同じ見出しの下）",
+        ),
+        ("file:会議 tag:仕事", "名前とタグで絞る"),
+        ("/\\d{4}-\\d{2}/", "正規表現"),
+        ("task:todo due:week", "タスクを探す"),
+    ] {
+        let row = ui
+            .add(egui::Button::new(RichText::new(example).small()).frame(false))
+            .on_hover_text(about);
+        if row.clicked() {
+            actions.push(Action::Search(example.to_string()));
+        }
+        ui.add(egui::Label::new(RichText::new(format!("　{about}")).small().weak()).wrap());
+    }
+}
+
+/// 補完の候補に出したブロックを、いまの本文から探す（行がずれていたら、同じ文のもの）
+fn find_block(text: &str, line: usize, label: &str) -> Option<block::Block> {
+    let mut same: Vec<_> = block::blocks(text)
+        .into_iter()
+        .filter(|b| b.text == label && b.id.is_none())
+        .collect();
+    let i = (0..same.len()).min_by_key(|&i| same[i].lines.start.abs_diff(line))?;
+    Some(same.swap_remove(i))
 }
 
 struct TreeDir {
@@ -669,6 +786,8 @@ pub struct App {
     search_query: String,
     search_hits: Vec<NoteHit>,
     search_key: Option<(String, u64)>,
+    /// 検索の条件の書き間違い
+    search_errors: Vec<String>,
     focus_search: bool,
     tree: Option<(u64, Vec<TreeDir>)>,
     palette: Option<Palette>,
@@ -777,6 +896,7 @@ impl App {
             search_query: String::new(),
             search_hits: Vec::new(),
             search_key: None,
+            search_errors: Vec::new(),
             focus_search: false,
             tree: None,
             palette: None,
@@ -1424,24 +1544,53 @@ impl App {
         ));
     }
 
-    /// 開いているノートの見出しへ移動する。`a#b` のような入れ子の指定は最後の見出しで探す。
+    /// ノートのブロックの終わりに `^id` を書き足す（リンクの補完で選んだとき）。
+    /// タブで開いていれば編集中の本文に、そうでなければファイルに書く
+    fn mark_block(&mut self, path: &str, line: usize, label: &str, id: &str) {
+        let Some(vault) = self.vault.as_mut() else {
+            return;
+        };
+        let tab = self.tabs.iter_mut().find(|t| t.path == path);
+        let source = match &tab {
+            Some(t) => Some(t.text.clone()),
+            None => vault.disk_text(path),
+        };
+        let Some(mut text) = source else {
+            self.toast(format!("ノートが見つかりません: {path}"));
+            return;
+        };
+        let Some((at, insert)) = find_block(&text, line, label).map(|b| b.add_id(&text, id)) else {
+            self.toast("リンク先のブロックが見つからないので、目印（^id）を付けられませんでした");
+            return;
+        };
+        text.insert_str(at, &insert);
+        match tab {
+            Some(tab) => {
+                tab.set_text(text);
+                tab.dirty = true;
+                tab.edited_at = Some(Instant::now());
+            }
+            None => {
+                let done = vault.write_note(path, &text);
+                self.generation += 1;
+                if let Err(e) = done {
+                    self.toast(format!("目印（^id）を付けられませんでした: {e:#}"));
+                }
+            }
+        }
+    }
+
+    /// 開いているノートの、見出しか `^id` のブロックへ移動する。`a#b` のような入れ子の指定は最後の見出しで探す。
     fn jump_to_heading(&mut self, path: &str, heading: &str) {
-        let want = heading
-            .rsplit('#')
-            .next()
-            .unwrap_or(heading)
-            .trim()
-            .to_lowercase();
         let Some(tab) = self.tabs.iter_mut().find(|t| t.path == path) else {
             return;
         };
-        let line = parse::parse(&tab.text)
-            .headings
-            .into_iter()
-            .find(|h| h.text.trim().to_lowercase() == want)
-            .map(|h| h.line);
-        match line {
-            Some(line) => tab.jump = Some(line),
+        match block::section(&tab.text, heading) {
+            Some(lines) => tab.jump = Some(lines.start),
+            None if heading.trim().is_empty() => {}
+            None if heading.trim_start().starts_with('^') => {
+                self.toast(format!("ブロックが見つかりません: {heading}"));
+            }
             None => self.toast(format!("見出しが見つかりません: {heading}")),
         }
     }
@@ -2107,6 +2256,7 @@ impl App {
                                 insert: i.insert.unwrap_or_else(|| i.label.clone()),
                                 label: i.label,
                                 detail: i.detail.unwrap_or_default(),
+                                mark: None,
                             })
                             .collect();
                         c.selected = 0;
@@ -3735,6 +3885,18 @@ impl App {
             }
             Action::ClosePane(id) => self.close_pane(id),
             Action::RenameProperty(old, new) => self.rename_property(&old, &new, ctx),
+            Action::RemoveSearch(i) => {
+                if i < self.workspace.searches.len() {
+                    self.workspace.searches.remove(i);
+                    self.save_workspace();
+                }
+            }
+            Action::MarkBlock {
+                path,
+                line,
+                text,
+                id,
+            } => self.mark_block(&path, line, &text, &id),
             Action::PluginComplete {
                 plugin,
                 id,
@@ -4119,7 +4281,7 @@ impl App {
             }
             LeftTab::Search => {
                 let edit = TextEdit::singleline(&mut self.search_query)
-                    .hint_text("検索  例: rust tag:memo \"完全一致\"")
+                    .hint_text("検索  例: rust -古い tag:memo")
                     .desired_width(f32::INFINITY);
                 let response = ui.add(edit);
                 if std::mem::take(&mut self.focus_search) {
@@ -4128,10 +4290,44 @@ impl App {
                 let key = (self.search_query.clone(), self.generation);
                 if self.search_key.as_ref() != Some(&key) {
                     self.search_hits = search::search(vault, &self.search_query, 200);
+                    self.search_errors = search::query_errors(&self.search_query);
                     self.search_key = Some(key);
                 }
-                if !self.search_query.trim().is_empty() {
+                let query = self.search_query.trim();
+                if query.is_empty() {
+                    ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+                        saved_searches(ui, &self.workspace.searches, actions);
+                    });
+                    return;
+                }
+                ui.horizontal(|ui| {
                     ui.weak(format!("{}件のノート", self.search_hits.len()));
+                    let saved = self.workspace.searches.iter().find(|s| s.query == query);
+                    match saved {
+                        Some(s) => {
+                            ui.weak(format!("・{}", s.name))
+                                .on_hover_text("この条件は、この名前で残してあります");
+                        }
+                        None => {
+                            if ui
+                                .small_button("残す…")
+                                .on_hover_text("この条件に名前を付けて残す")
+                                .clicked()
+                            {
+                                actions.push(Action::Dialog(Dialog::SaveSearch {
+                                    name: query.chars().take(30).collect(),
+                                    query: query.to_string(),
+                                }));
+                            }
+                        }
+                    }
+                });
+                if !self.search_errors.is_empty() {
+                    let text = format!("解釈できない条件: {}", self.search_errors.join("、"));
+                    let text = RichText::new(text)
+                        .small()
+                        .color(ui.visuals().warn_fg_color);
+                    ui.add(egui::Label::new(text).wrap());
                 }
                 let colors = self.theme.colors(self.cfg.dark);
                 ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
@@ -4204,7 +4400,13 @@ impl App {
                 } else {
                     "task:todo"
                 };
-                let query = format!("{status} sort:due {}", self.task_filter);
+                // 絞り込みに `task:` があれば、それに任せる
+                let filter = &self.task_filter;
+                let query = if filter.contains("task:") {
+                    format!("sort:due {filter}")
+                } else {
+                    format!("{status} sort:due ({filter})")
+                };
                 let key = (self.generation, query.clone(), today);
                 if self.task_cache.as_ref().is_none_or(|(k, _)| *k != key) {
                     let tasks = match search::run_query(vault, &query, today) {
@@ -5277,15 +5479,10 @@ impl App {
             )
         };
         let note_embed = |target: &str| -> Option<f32> {
-            let (note, heading) = hover::split_target(target);
-            let path = vault.resolve(note, &note_path)?;
-            // 自分自身の埋め込みは無限に入れ子になるので描かない
-            (path != note_path).then(|| {
-                embed_heights
-                    .get(&embed_key(path, heading))
-                    .copied()
-                    .unwrap_or(EMBED_ESTIMATE)
-            })
+            let heading = hover::split_target(target).1;
+            let path = hover::embed_path(vault, target, &note_path)?;
+            let height = embed_heights.get(&embed_key(&path, heading)).copied();
+            Some(height.unwrap_or(EMBED_ESTIMATE))
         };
         let load_image = |target: &str| -> Option<(egui::TextureId, egui::Vec2)> {
             let rel = vault
@@ -5812,8 +6009,8 @@ impl App {
                     }
                 }
                 editor::DecoKind::NoteEmbed(target) => {
-                    let (note, heading) = hover::split_target(target);
-                    let Some(path) = vault.resolve(note, &tab.path).map(str::to_string) else {
+                    let heading = hover::split_target(target).1;
+                    let Some(path) = hover::embed_path(vault, target, &tab.path) else {
                         continue;
                     };
                     let key = embed_key(&path, heading);
@@ -6170,8 +6367,37 @@ impl App {
         if accept {
             if let Some(c) = completion.take() {
                 if let Some(item) = c.items.get(c.selected) {
-                    let start = c.start.min(cursor);
-                    let insert = &item.insert;
+                    let mut start = c.start.min(cursor);
+                    let mut cursor = cursor;
+                    let mut insert = item.insert.clone();
+                    if let Some((path, line, label)) = &item.mark {
+                        let same = *path == tab.path;
+                        let text = if same {
+                            tab.text.as_str()
+                        } else {
+                            vault.note(path).map_or("", |n| n.text.as_str())
+                        };
+                        if let Some(b) = find_block(text, *line, label) {
+                            let new = b.new_id(text);
+                            insert.push_str(&new);
+                            if same {
+                                // 同じノートなら、リンクと一緒に書く（元に戻すのも一度で済む）
+                                let (at, mark) = b.add_id(text, &new);
+                                tab.text.insert_str(at, &mark);
+                                if at <= start {
+                                    start += mark.len();
+                                    cursor += mark.len();
+                                }
+                            } else {
+                                actions.push(Action::MarkBlock {
+                                    path: path.clone(),
+                                    line: *line,
+                                    text: label.clone(),
+                                    id: new,
+                                });
+                            }
+                        }
+                    }
                     // リンクの補完は `]]` で閉じる。プラグインの補完は `trigger` と入力した語を置き換える
                     let close = if c.plugin.is_some() || tab.text[cursor..].starts_with("]]") {
                         ""
@@ -6268,31 +6494,43 @@ impl App {
             let items = match query.split_once('#') {
                 // `[[ノート#見出し` → そのノートの見出しを候補にする（`[[#見出し` は同じノート）
                 Some((note, heading)) => {
-                    let text = if note.trim().is_empty() {
+                    let target = if note.trim().is_empty() {
+                        Some(tab.path.as_str())
+                    } else {
+                        vault.resolve(note, &tab.path)
+                    };
+                    let same = target == Some(tab.path.as_str());
+                    let text = if same {
                         Some(tab.text.as_str())
                     } else {
-                        vault
-                            .resolve(note, &tab.path)
-                            .and_then(|p| vault.note(p))
-                            .map(|n| n.text.as_str())
+                        target.and_then(|p| vault.note(p)).map(|n| n.text.as_str())
                     };
                     let want = heading.trim().to_lowercase();
-                    text.map(|t| parse::parse(t).headings)
-                        .unwrap_or_default()
-                        .into_iter()
-                        .filter(|h| h.text.to_lowercase().contains(&want))
-                        .take(20)
-                        .map(|h| {
-                            let shown =
-                                format!("{}{}", "  ".repeat(usize::from(h.level) - 1), h.text);
-                            let insert = format!("{note}#{}", h.text);
-                            CompletionItem {
-                                label: insert.clone(),
-                                insert,
-                                detail: shown,
-                            }
-                        })
-                        .collect()
+                    if let (Some(want), Some(text), Some(path)) =
+                        (want.strip_prefix('^'), text, target)
+                    {
+                        // `[[ノート#^` → ブロック。いま書いている行は出さない
+                        let here = same.then(|| tab.text[..cursor].matches('\n').count());
+                        block_items(text, path, note, want, here)
+                    } else {
+                        text.map(|t| parse::parse(t).headings)
+                            .unwrap_or_default()
+                            .into_iter()
+                            .filter(|h| h.text.to_lowercase().contains(&want))
+                            .take(20)
+                            .map(|h| {
+                                let shown =
+                                    format!("{}{}", "  ".repeat(usize::from(h.level) - 1), h.text);
+                                let insert = format!("{note}#{}", h.text);
+                                CompletionItem {
+                                    label: insert.clone(),
+                                    insert,
+                                    detail: shown,
+                                    mark: None,
+                                }
+                            })
+                            .collect()
+                    }
                 }
                 None => search::fuzzy(vault, query, 8)
                     .into_iter()
@@ -6307,6 +6545,7 @@ impl App {
                             label: insert.clone(),
                             insert,
                             detail: path.clone(),
+                            mark: None,
                         }
                     })
                     .collect(),
@@ -7144,6 +7383,12 @@ impl App {
                     input(ui, "ワークスペースを保存", "名前（同じ名前なら上書き）", name);
                     ui.weak("開いているタブと、左右の分割の配置を保存します");
                 }
+                Dialog::SaveSearch { name, query } => {
+                    input(ui, "検索を残す", "名前（同じ名前なら上書き）", name);
+                    ui.add_space(4.0);
+                    ui.weak("条件");
+                    ui.add(TextEdit::singleline(query).desired_width(f32::INFINITY));
+                }
                 Dialog::ToUtf8 {
                     path,
                     encoding,
@@ -7262,6 +7507,12 @@ impl App {
                     }
                     Err(e) => self.toast(format!("変換できません: {e:#}")),
                 }
+            }
+            Some(Dialog::SaveSearch { name, query })
+                if !name.trim().is_empty() && !query.trim().is_empty() =>
+            {
+                self.workspace.save_search(name.trim(), query.trim());
+                self.save_workspace();
             }
             Some(Dialog::SaveLayout { name }) if !name.trim().is_empty() => {
                 let name = name.trim().to_string();

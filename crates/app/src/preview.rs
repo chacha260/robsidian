@@ -85,7 +85,9 @@ pub fn file_uri(vault: &Vault, rel: &str) -> String {
 
 pub fn to_preview(text: &str, from: &str, vault: &Vault) -> String {
     let today = chrono::Local::now().date_naive();
-    let expanded = expand_embeds(text, from, vault);
+    // コメント（%%…%%）と、行の終わりの `^id` は見せない
+    let text = robsidian_core::block::visible(text, |_| String::new());
+    let expanded = expand_embeds(&text, from, vault);
     let expanded = expand_queries(&expanded, vault, today);
     let expanded = if BASES.load(Ordering::Relaxed) {
         expand_bases(&expanded, from, vault)
@@ -97,7 +99,9 @@ pub fn to_preview(text: &str, from: &str, vault: &Vault) -> String {
     let text = expanded.as_str();
     let parsed = parse::parse(text);
     let mut out = text.to_string();
-    for link in parsed.links.iter().rev() {
+    let mut links: Vec<&parse::Link> = parsed.links.iter().chain(&parsed.local_links).collect();
+    links.sort_by_key(|l| l.full.start);
+    for link in links.into_iter().rev() {
         let image = link
             .embed
             .then(|| vault.resolve_file(&link.target, from))
@@ -110,6 +114,8 @@ pub fn to_preview(text: &str, from: &str, vault: &Vault) -> String {
                 } else {
                     let mut label = match (&link.alias, &link.heading) {
                         (Some(a), _) if !a.is_empty() => a.clone(),
+                        // 同じノートの中へのリンク（`[[#見出し]]`）
+                        (_, Some(h)) if link.target.is_empty() => h.clone(),
                         (_, Some(h)) => format!("{} › {h}", link.target),
                         _ => link.target.clone(),
                     };
@@ -124,6 +130,10 @@ pub fn to_preview(text: &str, from: &str, vault: &Vault) -> String {
                     format!("[{label}]({SCHEME}{})", encode(&target))
                 };
                 out.replace_range(link.full.clone(), &replacement);
+            }
+            LinkKind::Markdown if link.target.is_empty() => {
+                let to = format!("#{}", link.heading.as_deref().unwrap_or_default());
+                out.replace_range(link.span.clone(), &format!("{SCHEME}{}", encode(&to)));
             }
             LinkKind::Markdown => {
                 if let Some(img) = image {
@@ -347,7 +357,12 @@ pub fn toggle_from_preview(source: &str, before: &str, after: &str) -> Option<St
         .iter()
         .position(|r| r.start <= at && at < r.end)?;
     let body = parse::parse(source).body_start;
-    let marker = task_markers(&source[body..]).into_iter().nth(k)?;
+    // コメントの中のタスクは、プレビューには出ていない
+    let hidden = robsidian_core::block::comments(source, body, true);
+    let marker = task_markers(&source[body..])
+        .into_iter()
+        .filter(|m| !hidden.iter().any(|h| h.contains(&(body + m.start))))
+        .nth(k)?;
     let (start, end) = (body + marker.start, body + marker.end);
     // プレビュー側の新しい状態と違えば、元のノートのタスクを切り替える
     // （完了日や繰り返しの次の回も付ける。core::task::toggle）
@@ -417,9 +432,9 @@ pub fn expand_embeds(text: &str, from: &str, vault: &Vault) -> String {
         }
         let target = (!fence).then(|| crate::editor::embed_only(line)).flatten();
         let resolved = target.as_deref().and_then(|t| {
-            let (note, heading) = crate::hover::split_target(t);
-            let path = vault.resolve(note, from)?;
-            (path != from).then(|| (path.to_string(), heading.map(str::to_string)))
+            let heading = crate::hover::split_target(t).1;
+            let path = crate::hover::embed_path(vault, t, from)?;
+            Some((path, heading.map(str::to_string)))
         });
         let Some((path, heading)) = resolved else {
             out.push_str(line);
@@ -431,11 +446,12 @@ pub fn expand_embeds(text: &str, from: &str, vault: &Vault) -> String {
         };
         let excerpt = crate::hover::excerpt(&note.text, heading.as_deref());
         let title = match &heading {
-            Some(h) => format!("{} › {h}", note.name),
-            None => note.name.clone(),
+            Some(h) if !h.starts_with('^') => format!("{} › {h}", note.name),
+            _ => note.name.clone(),
         };
         let stem = path.strip_suffix(".md").unwrap_or(&path);
-        out.push_str(&format!("> **[[{stem}|{title}]]**\n>\n"));
+        let to = heading.map(|h| format!("#{h}")).unwrap_or_default();
+        out.push_str(&format!("> **[[{stem}{to}|{title}]]**\n>\n"));
         for l in excerpt.lines() {
             let l = match robsidian_core::task::task_in_line(l) {
                 Some((at, status, _)) => {
@@ -556,6 +572,33 @@ mod callout_tests {
     }
 
     #[test]
+    fn comments_blocks_and_local_links() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = "公開 %%秘密%%\n\n%%\n- [ ] 隠れたタスク\n%%\n\n- [ ] 見える ^t1\n\n[[#^t1|ここ]] [[b#^x]] [上](#節)\n\n![[b#^x]]\n\n![[#^t1]]\n";
+        std::fs::write(dir.path().join("a.md"), a).unwrap();
+        std::fs::write(dir.path().join("b.md"), "前\n\n- 項目 ^x\n- 次\n").unwrap();
+        let v = Vault::open(dir.path()).unwrap();
+        let out = to_preview(a, "a.md", &v);
+        for hidden in ["秘密", "隠れた", "%%", "^t1\n", "次"] {
+            assert!(!out.contains(hidden), "{hidden}: {out}");
+        }
+        assert!(out.contains("[ここ](rob:%23%5Et1)"), "{out}");
+        assert!(out.contains("[上](rob:%23%E7%AF%80)"), "{out}");
+        assert!(
+            out.contains("> **[b](rob:b%23%5Ex)**\n>  \n> - 項目") || out.contains("> - 項目"),
+            "{out}"
+        );
+        assert!(out.contains("> - □ 見える"), "{out}");
+        assert_eq!(decode_link("rob:%23%5Et1").as_deref(), Some("#^t1"));
+        // 見えている1つ目のチェックボックスは、コメントの中のタスクではなく、2つ目のタスク
+        let after = out.replacen("[ ]", "[x]", 1);
+        let toggled = toggle_from_preview(a, &out, &after).unwrap();
+        assert!(toggled.contains("- [ ] 隠れたタスク"));
+        assert!(toggled.contains("- [x] 見える ✅"));
+        assert!(toggled.contains(" ^t1\n"));
+    }
+
+    #[test]
     fn embeds_expand_once_without_checkboxes() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(
@@ -571,7 +614,7 @@ mod callout_tests {
         let v = Vault::open(dir.path()).unwrap();
         let out = expand_embeds(&v.note("b.md").unwrap().text, "b.md", &v);
         assert!(out.contains("> **[[a|a]]**\n>\n> # A\n> - □ 未\n> - ■ 済\n"));
-        assert!(out.contains("> **[[a|a › 節]]**\n>\n> ## 節\n> 中身\n"));
+        assert!(out.contains("> **[[a#節|a › 節]]**\n>\n> ## 節\n> 中身\n"));
         // コードブロックの中は展開しない
         assert!(out.contains("```\n![[a]]\n```"));
         assert!(task_markers(&out).is_empty());

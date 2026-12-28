@@ -3,7 +3,7 @@
 use anyhow::{bail, Context, Result};
 use pulldown_cmark::{html, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 use robsidian_core::vault::{file_name, parent_dir};
-use robsidian_core::{parse, LinkKind, Vault};
+use robsidian_core::{block, parse, LinkKind, Vault};
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::fs;
@@ -26,17 +26,13 @@ img { max-width: 100%; }
 .tags a { margin-right: 8px; }
 "#;
 
-/// 見出しのアンカーにする文字列（英数字と日本語などはそのまま、空白は `-`）。
-pub fn slug(text: &str) -> String {
-    let mut out = String::new();
-    for c in text.trim().chars() {
-        if c.is_alphanumeric() || c == '-' || c == '_' {
-            out.extend(c.to_lowercase());
-        } else if c.is_whitespace() && !out.ends_with('-') {
-            out.push('-');
-        }
+/// `#` の後ろの指定（見出しか `^id`）に対応する、ページの中のアンカー
+fn anchor(want: &str) -> String {
+    let last = want.rsplit('#').next().unwrap_or(want).trim();
+    match last.strip_prefix('^') {
+        Some(id) => format!("^{}", id.to_lowercase()),
+        None => parse::slug(last),
     }
-    out.trim_matches('-').to_string()
 }
 
 /// URLのパス部分として安全な形にする。
@@ -77,15 +73,35 @@ fn page_of(note: &str) -> String {
 
 /// ノートの本文のリンクを、書き出し先のHTMLへのリンクに書き換えたMarkdownにする。
 fn rewrite_links(vault: &Vault, path: &str, text: &str, attachments: &mut Vec<String>) -> String {
+    // コメント（%%…%%）は載せない。`^id` は、リンクの飛び先にする
+    let text = &*block::visible(text, |id| {
+        format!(" <span id=\"^{}\"></span>", id.to_lowercase())
+    });
     let parsed = parse::parse(text);
     let mut out = text.to_string();
-    for link in parsed.links.iter().rev() {
+    let mut links: Vec<&parse::Link> = parsed.links.iter().chain(&parsed.local_links).collect();
+    links.sort_by_key(|l| l.full.start);
+    for link in links.into_iter().rev() {
+        if link.target.is_empty() {
+            // 同じページの中へのリンク
+            let want = link.heading.as_deref().unwrap_or_default();
+            let to = encode(&anchor(want)).replace('^', "%5E");
+            let rep = match link.kind {
+                LinkKind::Wiki => {
+                    let label = link.alias.as_deref().filter(|a| !a.is_empty());
+                    format!("[{}](#{to})", label.unwrap_or(want).replace(']', "\\]"))
+                }
+                LinkKind::Markdown => format!("#{to}"),
+            };
+            out.replace_range(link.full.clone(), &rep);
+            continue;
+        }
         let note = vault.resolve(&link.target, path);
         let file = vault.resolve_file(&link.target, path);
         let anchor = link
             .heading
             .as_deref()
-            .map(|h| format!("#{}", slug(h)))
+            .map(|h| format!("#{}", encode(&anchor(h)).replace('^', "%5E")))
             .unwrap_or_default();
         let label = link
             .alias
@@ -178,8 +194,11 @@ fn render(md: &str) -> String {
                     html::push_html(&mut body, inner.into_iter());
                     let n = level as usize;
                     events.push(Event::Html(
-                        format!("<h{n} id=\"{}\">{body}</h{n}>\n", html_escape(&slug(&text)))
-                            .into(),
+                        format!(
+                            "<h{n} id=\"{}\">{body}</h{n}>\n",
+                            html_escape(&parse::slug(&text))
+                        )
+                        .into(),
                     ));
                 }
             }
@@ -222,6 +241,14 @@ pub fn run(vault: &Vault, out: &Path, force: bool) -> Result<usize> {
         .map_or_else(|| "vault".to_string(), |n| n.to_string_lossy().into_owned());
     let mut attachments: Vec<String> = Vec::new();
     let mut count = 0;
+    // コメントを除いた本文のタグとリンク（コメントの中のものを、タグやバックリンクの一覧にも載せない）
+    let shown: BTreeMap<&str, parse::Parsed> = vault
+        .notes()
+        .map(|n| {
+            let text = block::visible(&n.text, |_| String::new());
+            (n.path.as_str(), parse::parse(&text))
+        })
+        .collect();
     for note in vault.notes() {
         let root = "../".repeat(
             parent_dir(&note.path)
@@ -231,16 +258,21 @@ pub fn run(vault: &Vault, out: &Path, force: bool) -> Result<usize> {
         );
         let md = rewrite_links(vault, &note.path, &note.text, &mut attachments);
         let mut body = render(&md);
-        if !note.parsed.tags.is_empty() {
-            let tags: Vec<String> = note
-                .parsed
+        if !shown[&*note.path].tags.is_empty() {
+            let tags: Vec<String> = shown[&*note.path]
                 .tags
                 .iter()
                 .map(|t| format!("#{}", html_escape(t)))
                 .collect();
             let _ = writeln!(body, "<p class=\"tags\">{}</p>", tags.join(" "));
         }
-        let backlinks = vault.backlinks(&note.path);
+        let mut backlinks: Vec<_> = vault.backlinks(&note.path).iter().collect();
+        backlinks.retain(|b| {
+            shown[&*b.source]
+                .links
+                .iter()
+                .any(|l| vault.resolve(&l.target, &b.source) == Some(note.path.as_str()))
+        });
         if !backlinks.is_empty() {
             body.push_str("<section class=\"backlinks\"><h2>バックリンク</h2><ul>\n");
             let mut seen = Vec::new();
@@ -348,6 +380,35 @@ mod tests {
         // 空でない書き出し先は --force が要る
         assert!(run(&v, out.path(), false).is_err());
         assert!(run(&v, out.path(), true).is_ok());
-        assert_eq!(slug("Part 2: 日本語 見出し!"), "part-2-日本語-見出し");
+        assert_eq!(
+            parse::slug("Part 2: 日本語 見出し!"),
+            "part-2-日本語-見出し"
+        );
+    }
+
+    #[test]
+    fn comments_stay_private_and_blocks_are_anchors() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("a.md"),
+            "# 題: 名\n公開 %%秘密 [[b]] #ひみつ%%\n\n段落 ^P1\n\n[[#^p1]] [[#題 名|上]] [x](#^p1) [[b#^q]]\n\n%%\n下書き\n",
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("b.md"), "%%[[a]]%%\n").unwrap();
+        let v = Vault::open(dir.path()).unwrap();
+        let out = tempfile::tempdir().unwrap();
+        run(&v, out.path(), false).unwrap();
+        let a = std::fs::read_to_string(out.path().join("a.html")).unwrap();
+        for hidden in ["秘密", "ひみつ", "下書き", "%%", "バックリンク"] {
+            assert!(!a.contains(hidden), "{hidden}: {a}");
+        }
+        assert!(a.contains("<span id=\"^p1\"></span>"), "{a}");
+        assert!(a.contains("<a href=\"#%5Ep1\">^p1</a>"), "{a}");
+        assert!(
+            a.contains("<a href=\"#題-名\">上</a>") || a.contains("#%E9%A1%8C-%E5%90%8D\">上</a>"),
+            "{a}"
+        );
+        assert!(a.contains("<a href=\"#%5Ep1\">x</a>"), "{a}");
+        assert!(a.contains("href=\"b.html#%5Eq\""), "{a}");
     }
 }
