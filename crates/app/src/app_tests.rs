@@ -32,6 +32,8 @@ impl Ui {
         let root = dir.path().to_path_buf();
         let h = Harness::builder()
             .with_size([1280.0, 800.0])
+            // 日本語フォントの無い環境（CI の Linux など）でも、アプリと同じく四角で描いて続ける
+            .allow_missing_glyphs()
             .build_ui_state(
                 move |ui, app: &mut Option<App>| match app {
                     Some(app) => app.ui_inner(ui),
