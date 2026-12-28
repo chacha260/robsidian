@@ -356,6 +356,63 @@ pub fn paste_url(text: &str, sel: Range<usize>, pasted: &str) -> Option<Edit> {
     })
 }
 
+/// Web ページなどから貼り付けた Markdown を入れる。文字のまま入れるべき所なら None
+pub fn paste_markdown(text: &str, sel: Range<usize>, md: &str) -> Option<Edit> {
+    use robsidian_core::table;
+    let code = in_code_block(text, sel.start) || table::verbatim_at(text, sel.start);
+    if code || table::row_at(text, sel.start) {
+        return None;
+    }
+    let is_block = |l: &str| {
+        let p = parse_prefix(l);
+        p.marker != Marker::None
+            || !p.quote.is_empty()
+            || l.starts_with(['|', '#', ' '])
+            || l.starts_with("```")
+            || l == "---"
+    };
+    let mut start = sel.start;
+    let begin = line_start(text, start);
+    let before = &text[begin..start];
+    let mut lead = "";
+    let mut md = md.to_string();
+    let first_is_block = md.lines().next().is_some_and(is_block);
+    if first_is_block && !before.trim().is_empty() {
+        let here = parse_prefix(before);
+        let first = parse_prefix(md.lines().next().unwrap_or(""));
+        if here.marker != Marker::None && here.len == before.len() && first.marker != Marker::None {
+            // 空の項目にリストを貼り付けたら、その項目から始める
+            let indent = &before[..before.len() - before.trim_start_matches([' ', '\t']).len()];
+            if here.quote.is_empty() {
+                let lines: Vec<String> = md
+                    .lines()
+                    .map(|l| match l {
+                        "" => String::new(),
+                        l => format!("{indent}{l}"),
+                    })
+                    .collect();
+                md = lines.join("\n");
+                start = begin;
+            }
+        } else {
+            lead = "\n\n";
+        }
+    }
+    let last_is_block = md.contains('\n') && md.lines().last().is_some_and(is_block);
+    let after = text[sel.end..].lines().next().unwrap_or("");
+    let tail = if (last_is_block || first_is_block) && !after.trim().is_empty() {
+        "\n\n"
+    } else {
+        ""
+    };
+    let caret = start + lead.len() + md.len();
+    Some(Edit {
+        range: start..sel.end,
+        insert: format!("{lead}{md}{tail}"),
+        select: caret..caret,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -367,6 +424,29 @@ mod tests {
         let mut out = text.clone();
         edit.apply(&mut out);
         Some(mark(&out, edit.select))
+    }
+
+    #[test]
+    fn markdown_is_pasted_where_it_works() {
+        let paste = |at: &str, md: &str| run(at, |t, s| paste_markdown(t, s, md));
+        let same = |at: &str, md: &str, want: &str| {
+            assert_eq!(paste(at, md).as_deref(), Some(want), "{at:?}");
+        };
+        same("あ|い", "[x](https://a)", "あ[x](https://a)|い");
+        same("«あ»い", "**x**", "**x**|い");
+        same("あ|い", "## x", "あ\n\n## x|\n\nい");
+        same("|", "- a\n- b", "- a\n- b|");
+        // 空の項目に、リストを貼り付ける
+        same("- x\n  - |", "- a\n- b", "- x\n  - a\n  - b|");
+        same("- x |", "- a", "- x \n\n- a|");
+        for at in ["```\n|\n```", "| a| | b |\n|---|---|", "---\na: |\n---\n"] {
+            let (text, sel) = {
+                let i = at.rfind('|').unwrap();
+                (at.to_string(), i..i)
+            };
+            let sel = if at.starts_with('|') { 3..3 } else { sel };
+            assert_eq!(paste_markdown(&text, sel, "**x**"), None, "{at:?}");
+        }
     }
 
     fn unmark(marked: &str) -> (String, Range<usize>) {

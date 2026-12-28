@@ -3,6 +3,7 @@
 //! 一覧は条件を変えたときに作る。開いている間に外でノートが変わっても作り直さず、書くときに飛ばす
 //! （外したはずの所が、作り直しで選び直されないように）。
 
+use crate::access::Named as _;
 use crate::editor::Colors;
 use eframe::egui::{self, text::LayoutJob, Color32, RichText, ScrollArea, TextEdit};
 use robsidian_core::replace::{self, Change, Hit, NotePlan, Query};
@@ -99,26 +100,29 @@ impl ReplaceView {
                     ui.label("検索");
                     ui.horizontal(|ui| {
                         let width = (ui.available_width() - 90.0).max(120.0);
-                        let r =
-                            ui.add(TextEdit::singleline(&mut self.query.text).desired_width(width));
+                        let r = ui
+                            .add(TextEdit::singleline(&mut self.query.text).desired_width(width))
+                            .named("検索");
                         if std::mem::take(&mut self.focus) {
                             r.request_focus();
                         }
                         ui.toggle_value(&mut self.query.case, "Aa")
-                            .on_hover_text("大文字小文字を区別する");
+                            .tip("大文字小文字を区別する");
                         ui.toggle_value(&mut self.query.regex, ".*")
-                            .on_hover_text("正規表現（置換で $1 などが使える）");
+                            .tip("正規表現（置換で $1 などが使える）");
                     });
                     ui.end_row();
                     ui.label("置換");
-                    ui.add(TextEdit::singleline(&mut self.with).desired_width(f32::INFINITY));
+                    ui.add(TextEdit::singleline(&mut self.with).desired_width(f32::INFINITY))
+                        .named("置換");
                     ui.end_row();
                     ui.label("フォルダ");
                     ui.add(
                         TextEdit::singleline(&mut self.folder)
                             .hint_text("空なら vault のすべて")
                             .desired_width(f32::INFINITY),
-                    );
+                    )
+                    .named("フォルダ");
                     ui.end_row();
                 });
             self.refresh(vault);
@@ -191,7 +195,7 @@ impl ReplaceView {
                                 let mut on = skipped < n;
                                 let check = egui::Checkbox::without_text(&mut on)
                                     .indeterminate(skipped > 0 && skipped < n);
-                                if ui.add(check).changed() {
+                                if ui.add(check).named(&p.path).changed() {
                                     // 一部だけ外れているときは、すべて選ぶ
                                     let all = skipped > 0;
                                     for j in 0..n {
@@ -209,7 +213,8 @@ impl ReplaceView {
                                 let h = &p.hits[j];
                                 ui.add_space(20.0);
                                 let mut on = !off.contains(&(i, j));
-                                if ui.checkbox(&mut on, "").changed() {
+                                let name = format!("{} の{}行目", p.path, h.line + 1);
+                                if ui.checkbox(&mut on, "").named(&name).changed() {
                                     if on {
                                         off.remove(&(i, j));
                                     } else {

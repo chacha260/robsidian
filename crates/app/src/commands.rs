@@ -67,6 +67,10 @@ pub enum Command {
     RenameHeading,
     UnusedFiles,
     Print,
+    /// 書式を付けずに貼り付け
+    PastePlain,
+    /// ほかのアプリから開くためのリンク
+    CopyUrl,
 }
 
 pub const CTRL: Modifiers = Modifiers::COMMAND;
@@ -98,6 +102,8 @@ impl Command {
             Command::ReopenTab => "reopen closed tab undo close",
             Command::TogglePin => "pin unpin tab",
             Command::RenameHeading => "rename heading",
+            Command::PastePlain => "paste plain text without formatting",
+            Command::CopyUrl => "copy url uri link robsidian",
             Command::Print => "print pdf export html browser",
             Command::UnusedFiles => "unused attachments files clean up orphan images",
             Command::NextTab => "next tab",
@@ -206,6 +212,11 @@ pub const COMMANDS: &[CommandEntry] = &[
         "vault全体を検索",
         Some((CTRL_SHIFT, Key::F)),
     ),
+    (
+        Command::PastePlain,
+        "書式なしで貼り付け（文字だけ）",
+        Some((CTRL_SHIFT, Key::V)),
+    ),
     (Command::PrevTab, "前のタブ", Some((CTRL_SHIFT, Key::Tab))),
     (
         Command::QuickSwitch,
@@ -260,6 +271,11 @@ pub const COMMANDS: &[CommandEntry] = &[
     ),
     (Command::Delete, "現在のノートをゴミ箱へ", None),
     (Command::History, "現在のノートの履歴（復元）", None),
+    (
+        Command::CopyUrl,
+        "このノートを開くリンク（robsidian://）をコピー",
+        None,
+    ),
     (Command::GoBack, "戻る", Some((NAV, Key::ArrowLeft))),
     (Command::GoForward, "進む", Some((NAV, Key::ArrowRight))),
     (Command::ToggleBookmark, "ブックマークに追加 / 解除", None),

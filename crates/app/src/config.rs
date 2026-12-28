@@ -101,6 +101,8 @@ pub struct Config {
     pub smart_lists: bool,
     /// 括弧・記号の自動補完と、選択範囲を囲む入力
     pub auto_pair: bool,
+    /// Web ページなどからの貼り付けを Markdown にする
+    pub paste_html: bool,
     /// 入力が止まってから自動保存するまでの秒数
     pub autosave_secs: f32,
     /// git: 変更があれば、この間隔（分）で自動でコミットする（0 なら自動ではしない）
@@ -374,6 +376,7 @@ impl Default for Config {
             max_width: 760.0,
             smart_lists: true,
             auto_pair: true,
+            paste_html: true,
             autosave_secs: 1.2,
             git_auto_commit_mins: 0,
             git_auto_fetch_mins: 0,
@@ -403,6 +406,11 @@ fn config_path() -> Option<PathBuf> {
         return None;
     }
     Some(dirs::config_dir()?.join("robsidian").join("config.json"))
+}
+
+/// 起動中の窓の、受け取り口の情報を置くフォルダ
+pub fn run_dir() -> Option<PathBuf> {
+    Some(config_path()?.with_file_name("run"))
 }
 
 impl Config {

@@ -10,6 +10,7 @@ pub mod export;
 pub mod formula;
 pub mod git;
 pub mod history;
+pub mod html;
 pub mod math;
 pub mod mathml;
 pub mod parse;
@@ -28,6 +29,7 @@ pub mod text;
 pub mod theme;
 pub mod unused;
 pub mod update;
+pub mod uri;
 pub mod usercmd;
 pub mod vault;
 

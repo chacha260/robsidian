@@ -1731,7 +1731,13 @@ pub fn is_url(target: &str) -> bool {
     })
 }
 
-const URL_SCHEMES: [&str; 3] = ["https://", "http://", "mailto:"];
+const URL_SCHEMES: [&str; 5] = [
+    "https://",
+    "http://",
+    "mailto:",
+    "robsidian://",
+    "obsidian://",
+];
 
 /// カーソル位置で開けるもの: ノートへのリンクか、`[文字](https://…)`・本文に書いた URL
 pub fn follow_at(text: &str, byte_pos: usize) -> Option<String> {

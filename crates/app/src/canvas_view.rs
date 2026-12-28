@@ -8,6 +8,7 @@
 //!
 //! 変更は操作が終わるたびにファイルへ書く（書くのはアプリ側。`take_save` で受け取る）。
 
+use crate::access::Named as _;
 use crate::editor::Colors;
 use eframe::egui::{
     self, Color32, CornerRadius, FontId, Key, Modifiers, Pos2, Rect, Sense, Stroke, Vec2,
@@ -964,9 +965,12 @@ impl CanvasView {
             .default_width(320.0)
             .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
             .show(ui.ctx(), |ui| {
-                let r = ui.add(
-                    egui::TextEdit::singleline(&mut picker.query).hint_text("ノート・画像の名前"),
-                );
+                let r = ui
+                    .add(
+                        egui::TextEdit::singleline(&mut picker.query)
+                            .hint_text("ノート・画像の名前"),
+                    )
+                    .named("ノート・画像の名前");
                 r.request_focus();
                 let q = picker.query.to_lowercase();
                 let mut items: Vec<&str> = vault

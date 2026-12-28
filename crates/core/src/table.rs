@@ -626,24 +626,45 @@ pub fn paste_tsv(text: &str, sel: Range<usize>, pasted: &str) -> Option<Edit> {
     Some(place(text, sel, &table, None))
 }
 
+/// 行と列（長さをそろえたもの）から表を作る。最初の行が見出し
+pub fn from_rows(rows: Vec<Vec<String>>) -> String {
+    let columns = rows.first().map_or(0, Vec::len);
+    let grid = Grid {
+        rows,
+        aligns: vec![Align::None; columns],
+    };
+    let (table, _) = grid.render("", (0, 0));
+    table.trim_end().to_string()
+}
+
 /// `pos` が、表を置ける所か（コードブロック・数式・プロパティ・ほかの表・引用の中ではない）
 fn plain_at(text: &str, pos: usize) -> bool {
+    let line = line_at(text, pos);
+    !is_row(line) && !line.trim_start().starts_with('>') && !verbatim_at(text, pos)
+}
+
+fn line_at(text: &str, pos: usize) -> &str {
+    let start = text[..pos].rfind('\n').map_or(0, |i| i + 1);
+    text[start..].lines().next().unwrap_or("")
+}
+
+/// `pos` が表の行の中か
+pub fn row_at(text: &str, pos: usize) -> bool {
+    is_row(line_at(text, pos))
+}
+
+/// `pos` が、Markdown として読まれない所（コードブロック・数式・プロパティ）の中か
+pub fn verbatim_at(text: &str, pos: usize) -> bool {
     let lines: Vec<&str> = text
         .split_inclusive('\n')
         .map(|l| l.trim_end_matches(['\n', '\r']))
         .collect();
     let here = text[..pos].matches('\n').count();
-    if lines
-        .get(here)
-        .is_some_and(|l| is_row(l) || l.trim_start().starts_with('>'))
-    {
-        return false;
-    }
     let mut n = body_line(text);
     while n < here {
         n = verbatim_end(&lines, n).map_or(n + 1, |end| end + 1);
     }
-    n == here
+    n != here
 }
 
 #[cfg(test)]

@@ -1,5 +1,6 @@
 //! ショートカットの割り当て。設定には、既定と違うものだけを（コマンドの id → キー）で残す。
 
+use crate::access::Named as _;
 use crate::commands::{Command, COMMANDS};
 use crate::config::Features;
 use crate::external::{is_mac, key_name, parse_key};
@@ -75,7 +76,8 @@ fn refused(key: KeyboardShortcut) -> Option<&'static str> {
         return Some("Ctrl か Alt と組み合わせるか、F1 などのキーにしてください");
     }
     let edit = [Key::A, Key::C, Key::V, Key::X, Key::Y, Key::Z];
-    if m.command && !m.alt && edit.contains(&key.logical_key) {
+    let plain_paste = m.shift && key.logical_key == Key::V;
+    if m.command && !m.alt && !plain_paste && edit.contains(&key.logical_key) {
         return Some("コピーや「元に戻す」などの、文字の編集に使うキーです");
     }
     None
@@ -172,7 +174,8 @@ impl Editor {
                 egui::TextEdit::singleline(&mut self.filter)
                     .hint_text("コマンドかキーで絞り込み")
                     .desired_width(260.0),
-            );
+            )
+            .named("コマンドかキーで絞り込み");
             if ui
                 .add_enabled(
                     !overrides.is_empty(),
@@ -219,12 +222,7 @@ impl Editor {
                     // 押したキーが、ボタンの操作（スペースや Enter）にならないように
                     button.surrender_focus();
                 }
-                if key.is_some()
-                    && ui
-                        .small_button("×")
-                        .on_hover_text("割り当てを外す")
-                        .clicked()
-                {
+                if key.is_some() && ui.small_button("×").tip("割り当てを外す").clicked() {
                     set(overrides, i, None);
                     changed = true;
                 }

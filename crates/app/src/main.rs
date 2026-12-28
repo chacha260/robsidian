@@ -1,6 +1,7 @@
 //! Robsidian — Obsidian互換vaultのためのネイティブMarkdownノートアプリ。
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod access;
 mod app;
 mod base_view;
 mod canvas_view;
@@ -16,6 +17,7 @@ mod graph;
 mod highlight;
 mod history_view;
 mod hover;
+mod instance;
 mod math_view;
 mod mermaid;
 mod open;
@@ -34,16 +36,20 @@ mod sidebar;
 mod theme;
 mod unused_view;
 mod updates;
+mod url_scheme;
 mod vim;
 mod wheel;
 mod workspace;
 
 use eframe::egui;
-use std::path::PathBuf;
 
 fn main() -> eframe::Result {
     robsidian_core::proc::for_gui();
-    let vault = std::env::args_os().nth(1).map(PathBuf::from);
+    let start = app::Start::new(std::env::args_os().nth(1), config::Config::load());
+    // もう開いていれば、その窓に任せて終わる
+    if config::run_dir().is_some_and(|d| instance::send(&d, &start.request())) {
+        return Ok(());
+    }
     let viewport = egui::ViewportBuilder::default()
         .with_title("Robsidian")
         // Linux で、.desktop のアイコンと窓を結び付ける名前
@@ -64,7 +70,7 @@ fn main() -> eframe::Result {
         options,
         Box::new(move |cc| {
             egui_extras::install_image_loaders(&cc.egui_ctx);
-            Ok(Box::new(app::App::new(cc, vault)))
+            Ok(Box::new(app::App::new(cc, start)))
         }),
     )
 }

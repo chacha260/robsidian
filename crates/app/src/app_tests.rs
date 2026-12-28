@@ -3,6 +3,7 @@
 //! 描いた結果の見た目は見ない（`.claude/skills/gui-check`）。ここで見るのは、キーを押した後の本文・
 //! タブ・ファイルの中身。
 
+use super::panels::plain_term;
 use super::*;
 use crate::commands::{CTRL, CTRL_SHIFT};
 use egui_kittest::{kittest::Queryable, Harness};
@@ -168,7 +169,8 @@ fn block_completion_marks_the_target() {
 fn links_open_tabs_at_the_target() {
     let mut ui = Ui::new(&[("a.md", "[[b#^x]]"), ("b.md", "# 見出し\n\n一\n\n二 ^x\n")]);
     ui.end("a.md");
-    ui.app().follow_link("b#^x", "a.md");
+    let ctx = ui.h.ctx.clone();
+    ui.app().follow_link("b#^x", "a.md", &ctx);
     ui.frames(3);
     assert_eq!(ui.paths(), ["a.md", "b.md"]);
     let app = ui.app();
@@ -279,6 +281,76 @@ fn spreadsheet_cells_are_pasted_as_a_table() {
     ui.h.event(egui::Event::Paste("a\tb\n1\t2\n".into()));
     ui.frames(3);
     assert_eq!(ui.text(), "| a   | b   |\n| --- | --- |\n| 1   | 2   |\n");
+}
+
+#[test]
+fn web_pages_are_pasted_as_markdown() {
+    let mut ui = Ui::new(&[("a.md", "前"), ("c.md", "```\n")]);
+    ui.app().read_html = || {
+        Some("<h2>題</h2><ul><li><a href='https://a.jp'>リンク</a></li><li>項目</li></ul>".into())
+    };
+    let paste = |ui: &mut Ui| {
+        ui.h.event(egui::Event::Paste("題\nリンク\n項目".into()));
+        ui.frames(3);
+    };
+    ui.end("a.md");
+    paste(&mut ui);
+    let want = "前\n\n## 題\n\n- [リンク](https://a.jp)\n- 項目";
+    assert_eq!(ui.text(), want);
+    // 1回で元に戻る
+    ui.key(CTRL, Key::Z);
+    assert_eq!(ui.text(), "前");
+    // 書式なし。その次からは、また書式付き
+    let ctx = ui.h.ctx.clone();
+    ui.app().run(Command::PastePlain, &ctx);
+    paste(&mut ui);
+    assert_eq!(ui.text(), "前題\nリンク\n項目");
+    ui.key(CTRL, Key::Z);
+    ui.frames(3);
+    paste(&mut ui);
+    assert_eq!(ui.text(), want);
+    // コードブロックの中と、設定でオフにしたときは、文字だけ
+    ui.end("c.md");
+    paste(&mut ui);
+    assert_eq!(ui.text(), "```\n題\nリンク\n項目");
+    ui.app().cfg.paste_html = false;
+    ui.end("a.md");
+    ui.key(CTRL, Key::A);
+    paste(&mut ui);
+    assert_eq!(ui.text(), "題\nリンク\n項目");
+}
+
+#[test]
+fn links_from_other_apps_only_show_things() {
+    let mut ui = Ui::new(&[("a.md", ""), ("日 記/b.md", "# x\n\n# y\n"), ("p.sh", "")]);
+    let ctx = ui.h.ctx.clone();
+    let name = vault_name(ui.dir.path()).into_owned();
+    let open = |ui: &mut Ui, url: &str| {
+        ui.app().toast = None;
+        ui.app().open_link(url, &ctx);
+        ui.app().toast.as_ref().map(|t| t.0.clone())
+    };
+    let url = uri::to_note(&name, "日 記/b.md");
+    assert_eq!(open(&mut ui, &format!("{url}%23y")), None);
+    let app = ui.app();
+    assert_eq!(app.tabs[app.active].path, "日 記/b.md");
+    assert_eq!(app.tabs[app.active].jump, Some(2));
+    // 無いノートを作ったり、vault の外や、ほかのアプリで開くものを開いたりしない
+    for (url, why) in [
+        ("robsidian://open?file=new", "見つかりません"),
+        ("robsidian://open?file=../../etc/passwd", "見つかりません"),
+        ("robsidian://open?file=p.sh", "見つかりません"),
+        ("robsidian://open?path=/etc/passwd", "外です"),
+        ("robsidian://open?vault=other&file=a", "違います"),
+        ("robsidian://new?name=z&content=z", "行えません"),
+    ] {
+        let message = open(&mut ui, url).unwrap_or_default();
+        assert!(message.contains(why), "{url}: {message}");
+    }
+    assert_eq!(ui.paths(), ["日 記/b.md"]);
+    assert!(!ui.dir.path().join("new.md").exists() && !ui.dir.path().join("z.md").exists());
+    assert_eq!(open(&mut ui, "robsidian://search?query=x"), None);
+    assert_eq!(ui.app().search_query, "x");
 }
 
 #[test]
@@ -762,5 +834,95 @@ mod files {
         drop_file(&mut ui, Some(dir));
         assert!(ui.exists("箱/図.png"));
         assert_eq!(ui.text(), "前![[図.png]]![[図 1.png]]後");
+    }
+}
+
+/// 押せるものと入力欄で、読み上げる名前（文字か数字を含むもの）の無いもの
+fn unnamed(ui: &Ui) -> Vec<String> {
+    use egui::accesskit::Role;
+    use egui_kittest::kittest::NodeT;
+    let named = |s: Option<String>| s.is_some_and(|s| s.chars().any(char::is_alphanumeric));
+    let mut out = Vec::new();
+    for node in ui.h.root().children_recursive() {
+        let node = node.accesskit_node();
+        let role = node.role();
+        // 文字を見せるだけのものは、その文字が読まれる
+        let control = matches!(
+            role,
+            Role::Button
+                | Role::CheckBox
+                | Role::RadioButton
+                | Role::ComboBox
+                | Role::Link
+                | Role::Slider
+                | Role::SpinButton
+                | Role::TextInput
+                | Role::MultilineTextInput
+        );
+        if control && !named(node.label()) && !(role == Role::ComboBox && named(node.value())) {
+            let (label, at) = (node.label().unwrap_or_default(), node.data().bounds());
+            out.push(format!("{role:?} {label:?} {at:?}"));
+        }
+    }
+    out
+}
+
+#[test]
+fn controls_have_names_for_screen_readers() {
+    use egui_kittest::kittest::Queryable as _;
+    let mut ui = Ui::new(&[
+        (
+            "a.md",
+            "---\nk: 1\nd: 2026-01-01T10:00\ntags: [x]\n---\n# 見出し\n\n- [ ] する [[b]]\n",
+        ),
+        ("b.md", "[[a]] a"),
+        ("d/c.md", ""),
+        ("x.png", ""),
+    ]);
+    let ctx = ui.h.ctx.clone();
+    ui.end("a.md");
+    assert_eq!(unnamed(&ui), Vec::<String>::new(), "本文");
+    // 自分で描いたボタン
+    ui.h.get_by_label("新しいキャンバスを作る");
+    ui.h.get_by_label("クリックで完了にする");
+    let settings = ui.app().keys.tip("設定", Command::Settings);
+    ui.h.get_by_label(&settings);
+    ui.h.get_by_label("aを閉じる");
+    for tab in [
+        LeftTab::Search,
+        LeftTab::Tags,
+        LeftTab::Tasks,
+        LeftTab::Bookmarks,
+    ] {
+        ui.app().left_tab = tab;
+        ui.frames(3);
+        assert_eq!(unnamed(&ui), Vec::<String>::new(), "左サイドバー");
+    }
+    ui.app().run(Command::Replace, &ctx);
+    ui.frames(3);
+    assert_eq!(unnamed(&ui), Vec::<String>::new(), "検索バー");
+    ui.app().run(Command::Palette, &ctx);
+    ui.frames(3);
+    assert_eq!(unnamed(&ui), Vec::<String>::new(), "コマンドパレット");
+    ui.app().palette = None;
+    for command in [
+        Command::Settings,
+        Command::ReplaceAll,
+        Command::NewNote,
+        Command::InsertTable,
+        Command::UnusedFiles,
+        Command::ToggleGraph,
+    ] {
+        ui.app().settings = None;
+        ui.app().replace_all = None;
+        ui.app().unused = None;
+        ui.app().dialog = None;
+        ui.app().run(command, &ctx);
+        ui.frames(3);
+        if command == Command::ReplaceAll {
+            ui.app().open_replace_all("a".into());
+            ui.frames(3);
+        }
+        assert_eq!(unnamed(&ui), Vec::<String>::new(), "{command:?}");
     }
 }
