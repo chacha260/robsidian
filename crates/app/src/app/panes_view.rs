@@ -506,7 +506,9 @@ impl App {
             ui.horizontal(|ui| {
                 ui.selectable_value(&mut self.graph.local, true, "ローカル（現在のノート周辺）");
                 ui.selectable_value(&mut self.graph.local, false, "vault全体");
-                ui.weak("ドラッグで移動・ホイールで拡大縮小・クリックで開く");
+                ui.weak(
+                    "ドラッグで移動・ホイールで拡大縮小・クリックで開く（矢印キーと Enter でも）",
+                );
             });
             if let Some(vault) = &self.vault {
                 let current = self.tabs.get(self.active).map(|t| t.path.as_str());

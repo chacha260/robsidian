@@ -4,11 +4,12 @@
 //! - カードはクリックで選び、ドラッグで動かす（グループは中のカードごと動く）。右下の角で大きさを変える
 //! - 選んだカードの辺の丸からドラッグして、別のカードにつなぐ
 //! - ダブルクリック: テキストは書き換え、ノートは開く、空いた所ならテキストカードを作る
+//! - 矢印キーで、カードと線を順に選べる。Enter はダブルクリックと同じ
 //! - 右クリックで色・削除など。Delete で削除、Ctrl+Z / Ctrl+Shift+Z で元に戻す / やり直す
 //!
 //! 変更は操作が終わるたびにファイルへ書く（書くのはアプリ側。`take_save` で受け取る）。
 
-use crate::access::Named as _;
+use crate::access::{brief, Drawn, Named as _};
 use crate::editor::Colors;
 use eframe::egui::{
     self, Color32, CornerRadius, FontId, Key, Modifiers, Pos2, Rect, Sense, Stroke, Vec2,
@@ -64,6 +65,8 @@ struct Editing {
     buffer: String,
     /// 最初のフレームで入力欄にフォーカスを移す
     focus: bool,
+    /// キーで始めた（終わったら、元のカードに戻る）
+    by_key: bool,
 }
 
 /// 「ノートを追加」の窓（検索語, 置く位置（キャンバスの座標））
@@ -95,6 +98,8 @@ pub struct CanvasView {
     picker: Option<Picker>,
     undo: Vec<Canvas>,
     redo: Vec<Canvas>,
+    /// 選んでいるもの（無ければ先頭）を、キーの相手にする
+    take_focus: bool,
     /// ファイルに書く内容（アプリが `take_save` で受け取る）
     save: Option<String>,
 }
@@ -133,6 +138,7 @@ impl CanvasView {
             menu: None,
             menu_at: (0.0, 0.0),
             picker: None,
+            take_focus: false,
             undo: Vec::new(),
             redo: Vec::new(),
             save: None,
@@ -323,6 +329,7 @@ impl CanvasView {
                          カードはクリックで選び、ドラッグで動かす（グループは名前をつかむと中ごと動く）\n\
                          選んだカードの丸からドラッグで、別のカードにつなぐ。右下の角で大きさを変える\n\
                          ダブルクリック: テキストは書き換え、ノートは開く、空いた所ならカードを作る\n\
+                         矢印キーでも、カードと線を順に選べます。Enter はダブルクリックと同じ\n\
                          右クリックで色・削除など。Delete で削除、Ctrl+Z / Ctrl+Shift+Z で元に戻す / やり直す",
                     );
                 });
@@ -356,7 +363,8 @@ impl CanvasView {
         redo: bool,
     ) -> Option<Outcome> {
         let mut outcome = None;
-        let (rect, response) = ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
+        let (rect, response) =
+            ui.allocate_exact_size(ui.available_size(), Sense::CLICK | Sense::DRAG);
         let painter = ui.painter_at(rect);
         painter.rect_filled(rect, 0.0, colors.code_bg.gamma_multiply(0.5));
 
@@ -393,7 +401,7 @@ impl CanvasView {
         }
         let keys_here = self.editing.is_none()
             && self.picker.is_none()
-            && (response.hovered() || response.has_focus() || self.sel.is_some());
+            && (response.hovered() || self.sel.is_some());
         let (mut undo, mut redo, mut delete, mut escape) = (undo, redo, false, false);
         if keys_here {
             ui.input_mut(|i| {
@@ -419,6 +427,8 @@ impl CanvasView {
         }
         if delete {
             if let Some(sel) = self.sel.take() {
+                // キーで選んでいたなら、続けて選べるようにする
+                self.take_focus = ui.memory(|m| m.focused().is_some());
                 self.delete(c, &sel);
             }
         }
@@ -561,6 +571,13 @@ impl CanvasView {
             self.menu = None;
         }
 
+        // ---- キーと読み上げソフトで選ぶ ----
+        if self.editing.is_none() && self.picker.is_none() {
+            if let Some(o) = self.walk(ui, &response, vault, c) {
+                outcome = Some(o);
+            }
+        }
+
         // ---- 描画 ----
         self.paint(ui, &painter, rect, vault, colors, c);
         if let Some(Drag::Connect { from, side, to }) = &self.drag {
@@ -662,30 +679,127 @@ impl CanvasView {
         p: Pos2,
     ) -> Option<Outcome> {
         let hit = self.hit(rect, c, p);
-        if let Some(Sel::Node(id)) = hit {
-            let n = c.node(&id)?;
-            match n.kind.as_str() {
-                "text" => self.start_edit(EditTarget::Text(id), n.text.clone()),
-                "group" => self.start_edit(EditTarget::GroupLabel(id), n.label.clone()),
-                "file" => {
-                    let f = n.file.clone()?;
-                    return Some(if vault.note(&f).is_some() {
-                        Outcome::Open(f)
-                    } else {
-                        Outcome::OpenExternal(f)
-                    });
-                }
-                "link" => return n.url.clone().map(Outcome::OpenUrl),
-                _ => {}
-            }
-        } else if let Some(Sel::Edge(id)) = hit {
-            let label = c.edges.iter().find(|e| e.id == id)?.label.clone();
-            self.start_edit(EditTarget::EdgeLabel(id), label);
-        } else {
+        if hit.is_none() {
             let at = self.to_canvas(rect, p);
             self.add_text_at(c, at);
         }
+        self.activate(vault, c, hit?)
+    }
+
+    /// 開く。テキスト・グループ・線なら、書き換えを始める
+    fn activate(&mut self, vault: &Vault, c: &Canvas, target: Sel) -> Option<Outcome> {
+        match target {
+            Sel::Node(id) => {
+                let n = c.node(&id)?;
+                match n.kind.as_str() {
+                    "text" => self.start_edit(EditTarget::Text(id), n.text.clone()),
+                    "group" => self.start_edit(EditTarget::GroupLabel(id), n.label.clone()),
+                    "file" => {
+                        let f = n.file.clone()?;
+                        return Some(if vault.note(&f).is_some() {
+                            Outcome::Open(f)
+                        } else {
+                            Outcome::OpenExternal(f)
+                        });
+                    }
+                    "link" => return n.url.clone().map(Outcome::OpenUrl),
+                    _ => {}
+                }
+            }
+            Sel::Edge(id) => {
+                let label = c.edges.iter().find(|e| e.id == id)?.label.clone();
+                self.start_edit(EditTarget::EdgeLabel(id), label);
+            }
+        }
         None
+    }
+
+    /// 矢印キーと読み上げソフトで、カードと線を1つずつ選ぶ
+    fn walk(
+        &mut self,
+        ui: &egui::Ui,
+        area: &egui::Response,
+        vault: &Vault,
+        c: &Canvas,
+    ) -> Option<Outcome> {
+        let take_focus = std::mem::take(&mut self.take_focus);
+        let order = reading_order(c);
+        let is = |i: usize, sel: &Sel| match (order[i], sel) {
+            (Item::Node(n), Sel::Node(id)) => n.id == *id,
+            (Item::Edge(e), Sel::Edge(id)) => e.id == *id,
+            _ => false,
+        };
+        let at = (self.sel.as_ref()).and_then(|sel| (0..order.len()).find(|&i| is(i, sel)));
+        let name = match c.nodes.len() {
+            0 => "キャンバス。空です".to_string(),
+            n => format!(
+                "キャンバス。カード {n} 枚、線 {} 本。矢印キーで選び、Enter で開くか書き換えます",
+                c.edges.len()
+            ),
+        };
+        let rect = area.rect;
+        let place = |i: usize| match order[i] {
+            Item::Node(n) => self.node_rect(rect, n),
+            Item::Edge(e) => self.edge_points(rect, c, e).map_or(rect, |p| {
+                Rect::from_center_size(middle(p), Vec2::splat(20.0))
+            }),
+        };
+        let picked = Drawn {
+            area,
+            name: &name,
+            count: order.len(),
+            start: at.unwrap_or(0),
+            take_focus,
+        }
+        .show(
+            ui,
+            |i| match order[i] {
+                Item::Node(n) => &n.id,
+                Item::Edge(e) => &e.id,
+            },
+            place,
+            |i| match order[i] {
+                Item::Node(n) => spoken(vault, n),
+                Item::Edge(e) => spoken_edge(vault, c, e),
+            },
+            |i| match order[i] {
+                Item::Node(n) => surroundings(vault, c, n),
+                Item::Edge(_) => String::new(),
+            },
+        );
+        let sel = |i: usize| match order[i] {
+            Item::Node(n) => Sel::Node(n.id.clone()),
+            Item::Edge(e) => Sel::Edge(e.id.clone()),
+        };
+        let mut follow = false;
+        // マウスでほかのものを選んだら、キーの相手もそれに合わせる
+        if picked.focused.is_some() && picked.moved.is_none() && picked.focused != at {
+            if at.is_some() {
+                follow = true;
+                ui.ctx().request_repaint();
+            } else if area.clicked() {
+                ui.memory_mut(|m| m.focused().map(|id| m.surrender_focus(id)));
+            }
+        }
+        // Tab で入ったところ（まだ何も選んでいない）も、選んだことにする
+        let entered = picked.focused.filter(|_| at.is_none() && !area.clicked());
+        if let Some(i) = picked.moved.or(entered) {
+            let r = place(i);
+            // 見えていないものへ移ったら、真ん中に出す
+            if !rect.contains(r.center()) {
+                let by = (r.center() - rect.center()) / self.zoom;
+                self.origin += by;
+            }
+            self.sel = Some(sel(i));
+        }
+        self.take_focus = follow;
+        let target = sel(picked.pressed?);
+        self.sel = Some(target.clone());
+        let outcome = self.activate(vault, c, target);
+        if let Some(ed) = &mut self.editing {
+            ed.by_key = true;
+        }
+        outcome
     }
 
     fn start_edit(&mut self, target: EditTarget, text: Option<String>) {
@@ -693,6 +807,7 @@ impl CanvasView {
             target,
             buffer: text.unwrap_or_default(),
             focus: true,
+            by_key: false,
         });
     }
 
@@ -919,13 +1034,16 @@ impl CanvasView {
             resp.request_focus();
             ed.focus = false;
         }
-        let esc = resp.has_focus() && ui.input(|i| i.key_pressed(Key::Escape));
+        // Esc では、egui が先にフォーカスを外していることがある
+        let esc =
+            (resp.has_focus() || resp.lost_focus()) && ui.input(|i| i.key_pressed(Key::Escape));
         if !(esc || resp.lost_focus()) {
             return;
         }
         let Some(ed) = self.editing.take() else {
             return;
         };
+        self.take_focus = esc && ed.by_key;
         let before = c.clone();
         let text = (!ed.buffer.trim().is_empty()).then(|| ed.buffer.clone());
         match &ed.target {
@@ -1094,18 +1212,12 @@ impl CanvasView {
                 arrow(painter, points[0], dir(points[0], points[1]), size, col);
             }
             if let Some(label) = e.label.as_ref().filter(|_| !editing(&e.id)) {
-                // 3次ベジェ曲線の真ん中
-                let mid = (points[0].to_vec2()
-                    + points[1].to_vec2() * 3.0
-                    + points[2].to_vec2() * 3.0
-                    + points[3].to_vec2())
-                    / 8.0;
                 let galley = painter.layout_no_wrap(
                     label.clone(),
                     FontId::proportional((13.0 * z).clamp(8.0, 28.0)),
                     colors.text,
                 );
-                let at = mid.to_pos2() - galley.size() / 2.0;
+                let at = middle(points) - galley.size() / 2.0;
                 painter.rect_filled(
                     Rect::from_min_size(at, galley.size()).expand(3.0),
                     3.0,
@@ -1219,6 +1331,97 @@ impl CanvasView {
 }
 
 /// 辺の指定が無いとき、相手のカードのある向きの辺を選ぶ
+/// キーでたどるもの
+#[derive(Clone, Copy)]
+enum Item<'a> {
+    Node(&'a Node),
+    Edge(&'a Edge),
+}
+
+/// たどる順: カードを上から下・左から右へ、その後に線
+fn reading_order(c: &Canvas) -> Vec<Item<'_>> {
+    let mut nodes: Vec<&Node> = c.nodes.iter().collect();
+    nodes.sort_by(|a, b| a.y.total_cmp(&b.y).then(a.x.total_cmp(&b.x)));
+    let edges =
+        (c.edges.iter()).filter(|e| c.node(&e.from_node).is_some() && c.node(&e.to_node).is_some());
+    nodes
+        .into_iter()
+        .map(Item::Node)
+        .chain(edges.map(Item::Edge))
+        .collect()
+}
+
+/// カードの読み上げ方
+fn spoken(vault: &Vault, n: &Node) -> String {
+    let or = |text: Option<&String>, empty: &str| {
+        let text = brief(&plain(text.map_or("", |t| t)));
+        if text.is_empty() {
+            empty.to_string()
+        } else {
+            text
+        }
+    };
+    match n.kind.as_str() {
+        "text" => format!("カード: {}", or(n.text.as_ref(), "空")),
+        "group" => format!("グループ: {}", or(n.label.as_ref(), "名前なし")),
+        "link" => format!("リンク: {}", or(n.url.as_ref(), "空")),
+        "file" => {
+            let file = n.file.as_deref().unwrap_or_default();
+            let name = robsidian_core::vault::file_name(file);
+            if vault.note(file).is_some() {
+                format!("ノート: {}", name.trim_end_matches(".md"))
+            } else if vault.abs(file).is_file() {
+                format!("ファイル: {name}")
+            } else {
+                format!("ファイル: {name}（見つかりません）")
+            }
+        }
+        _ => "カード".to_string(),
+    }
+}
+
+/// 線の読み上げ方
+fn spoken_edge(vault: &Vault, c: &Canvas, e: &Edge) -> String {
+    let end = |id: &str| c.node(id).map_or_else(String::new, |n| spoken(vault, n));
+    let label = e.label.as_deref().map(brief).unwrap_or_default();
+    let label = if label.is_empty() {
+        label
+    } else {
+        format!(" {label}")
+    };
+    let (from, to) = (end(&e.from_node), end(&e.to_node));
+    format!("線{label}: 「{from}」から「{to}」")
+}
+
+/// カードの詳しい説明: 入っているグループと、つながっている相手
+fn surroundings(vault: &Vault, c: &Canvas, n: &Node) -> String {
+    let mut out = Vec::new();
+    for g in c.nodes.iter().filter(|g| g.kind == "group" && g.id != n.id) {
+        if g.encloses(n) {
+            out.push(format!("「{}」の中", spoken(vault, g)));
+        }
+    }
+    for e in &c.edges {
+        let (other, how) = if e.from_node == n.id {
+            (&e.to_node, "へつながる")
+        } else if e.to_node == n.id {
+            (&e.from_node, "からつながる")
+        } else {
+            continue;
+        };
+        if let Some(other) = c.node(other) {
+            out.push(format!("「{}」{how}", spoken(vault, other)));
+        }
+    }
+    out.join("、")
+}
+
+/// 3次ベジェ曲線の真ん中
+fn middle(p: [Pos2; 4]) -> Pos2 {
+    let sum = p[0].to_vec2() + (p[1].to_vec2() + p[2].to_vec2()) * 3.0 + p[3].to_vec2();
+    (sum / 8.0).to_pos2()
+}
+
 fn guess_side(from: Rect, to: Rect) -> &'static str {
     let d = to.center() - from.center();
     if d.x.abs() > d.y.abs() {

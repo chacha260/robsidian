@@ -837,6 +837,141 @@ mod files {
     }
 }
 
+const CANVAS: &str = r#"{"nodes":[
+{"id":"g","type":"group","label":"計画","x":-20,"y":-20,"width":600,"height":100},
+{"id":"t","type":"text","text":"**買う**もの","x":0,"y":0,"width":200,"height":60},
+{"id":"n","type":"file","file":"b.md","x":300,"y":0,"width":200,"height":60},
+{"id":"u","type":"link","url":"https://example.com/","x":0,"y":300,"width":200,"height":60}],
+"edges":[{"id":"e","fromNode":"t","toNode":"n","label":"次に"}]}"#;
+
+fn canvas_ui() -> Ui {
+    let mut ui = Ui::new(&[("b.md", "本文"), ("c.canvas", CANVAS)]);
+    let view = crate::canvas_view::CanvasView::new("c.canvas".into());
+    ui.app().canvas_view = Some(view);
+    ui.frames(3);
+    ui
+}
+
+/// いまキーの相手になっているものの、読み上げる名前と説明
+fn spoken(ui: &Ui) -> (String, String) {
+    use egui_kittest::kittest::NodeT;
+    let node = (ui.h.root().children_recursive()).find(|n| n.accesskit_node().is_focused());
+    node.map_or_else(Default::default, |n| {
+        let n = n.accesskit_node();
+        let about = n.data().description().unwrap_or_default().to_string();
+        (n.label().unwrap_or_default(), about)
+    })
+}
+
+/// 図の中へ、Tab で入る
+fn tab_into(ui: &mut Ui, first: &str) {
+    for _ in 0..80 {
+        ui.key(Modifiers::NONE, Key::Tab);
+        ui.frames(2);
+        if spoken(ui).0.starts_with(first) {
+            return;
+        }
+    }
+    panic!("{first} に Tab で入れない（いまは {:?}）", spoken(ui));
+}
+
+#[test]
+fn canvas_is_walked_with_keys() {
+    let mut ui = canvas_ui();
+    tab_into(&mut ui, "グループ: 計画");
+    let step = |ui: &mut Ui, key| {
+        ui.key(Modifiers::NONE, key);
+        ui.frames(2);
+        spoken(ui)
+    };
+    let (name, about) = step(&mut ui, Key::ArrowDown);
+    assert_eq!(name, "カード: 買うもの");
+    assert_eq!(about, "「グループ: 計画」の中、「ノート: b」へつながる");
+    assert_eq!(step(&mut ui, Key::ArrowRight).0, "ノート: b");
+    assert_eq!(
+        step(&mut ui, Key::ArrowDown).0,
+        "リンク: https://example.com/"
+    );
+    let line = "線 次に: 「カード: 買うもの」から「ノート: b」";
+    assert_eq!(step(&mut ui, Key::ArrowDown).0, line);
+    // 端では止まる
+    assert_eq!(step(&mut ui, Key::ArrowDown).0, line);
+    assert_eq!(step(&mut ui, Key::Home).0, "グループ: 計画");
+
+    // Enter で書き換え、Esc で元のカードに戻る
+    step(&mut ui, Key::ArrowDown);
+    step(&mut ui, Key::Enter);
+    ui.typing("新しい");
+    assert_eq!(step(&mut ui, Key::Escape).0, "カード: 買うもの新しい");
+    // 消しても、続けて選べる
+    ui.key(Modifiers::NONE, Key::Delete);
+    ui.frames(3);
+    assert_eq!(spoken(&ui).0, "グループ: 計画");
+    ui.key(Modifiers::COMMAND, Key::Z);
+    ui.frames(3);
+
+    // ノートは Enter で開く
+    step(&mut ui, Key::Home);
+    step(&mut ui, Key::ArrowDown);
+    assert_eq!(step(&mut ui, Key::ArrowDown).0, "ノート: b");
+    step(&mut ui, Key::Enter);
+    assert_eq!(ui.text(), "本文");
+}
+
+#[test]
+fn canvas_items_do_not_block_the_mouse() {
+    use egui_kittest::kittest::{NodeT, Queryable as _};
+    let mut ui = canvas_ui();
+    let center = |ui: &Ui, name: &str| {
+        let r = ui.h.get_by_label(name).accesskit_node().bounding_box();
+        let r = r.expect("場所");
+        egui::pos2((r.x0 + r.x1) as f32 / 2.0, (r.y0 + r.y1) as f32 / 2.0)
+    };
+    // キーで選んでいるカードを、マウスで動かせる
+    tab_into(&mut ui, "グループ: 計画");
+    ui.key(Modifiers::NONE, Key::ArrowDown);
+    ui.frames(2);
+    let from = center(&ui, "カード: 買うもの");
+    let to = from + egui::vec2(0.0, 80.0);
+    ui.h.drag_at(from);
+    ui.frames(2);
+    ui.h.hover_at(to);
+    ui.frames(2);
+    ui.h.drop_at(to);
+    ui.frames(3);
+    let moved = center(&ui, "カード: 買うもの") - from;
+    assert!((moved - (to - from)).length() < 2.0, "{moved:?}");
+    // マウスで選んだものから、キーで続けられる
+    let link = center(&ui, "リンク: https://example.com/");
+    ui.h.drag_at(link);
+    ui.h.drop_at(link);
+    ui.frames(4);
+    assert_eq!(spoken(&ui).0, "リンク: https://example.com/");
+}
+
+#[test]
+fn graph_is_walked_with_keys() {
+    use egui_kittest::kittest::Queryable as _;
+    let mut ui = Ui::new(&[("a.md", "[[b]] [[c]]"), ("b.md", "[[c]]"), ("c.md", "")]);
+    ui.end("a.md");
+    let ctx = ui.h.ctx.clone();
+    ui.app().run(Command::ToggleGraph, &ctx);
+    ui.frames(3);
+    // 矢印キーで入ると、開いているノートから始まる
+    ui.key(Modifiers::NONE, Key::ArrowDown);
+    ui.frames(2);
+    assert_eq!(spoken(&ui).0, "a、リンク 2 件");
+    assert_eq!(spoken(&ui).1, "つながり: b、c");
+    ui.key(Modifiers::NONE, Key::ArrowDown);
+    ui.frames(2);
+    assert_eq!(spoken(&ui).0, "b、リンク 2 件");
+    // 選んでいないものも、読み上げソフトから直接押せる
+    ui.h.get_by_label("c、リンク 2 件").click_accesskit();
+    ui.frames(3);
+    let app = ui.app();
+    assert_eq!(app.tabs[app.active].path, "c.md");
+}
+
 /// 押せるものと入力欄で、読み上げる名前（文字か数字を含むもの）の無いもの
 fn unnamed(ui: &Ui) -> Vec<String> {
     use egui::accesskit::Role;
