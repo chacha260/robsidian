@@ -28,6 +28,7 @@ mod ribbon;
 mod settings;
 mod sidebar;
 mod theme;
+mod unused_view;
 mod vim;
 mod wheel;
 mod workspace;

@@ -22,6 +22,7 @@ pub mod task;
 pub mod template;
 pub mod text;
 pub mod theme;
+pub mod unused;
 pub mod usercmd;
 pub mod vault;
 

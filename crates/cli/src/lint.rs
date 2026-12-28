@@ -1,6 +1,6 @@
 //! `rob lint`: vaultの問題を `パス:行: 内容` の形で報告する。
 
-use robsidian_core::{block, parse, LinkKind, Vault};
+use robsidian_core::{block, parse, unused, LinkKind, Vault};
 use serde::Serialize;
 use std::collections::BTreeMap;
 
@@ -19,6 +19,29 @@ pub struct Issue {
 pub enum Level {
     Error,
     Warning,
+}
+
+/// どこからも使われていない添付ファイル（`--unused-files`）
+pub fn unused_files(vault: &Vault) -> Vec<Issue> {
+    let issue = |u: unused::Unused| {
+        let size = unused::size_label(u.size);
+        Issue {
+            path: u.path,
+            line: 0,
+            level: Level::Warning,
+            code: if u.mentioned {
+                "maybe-unused-file"
+            } else {
+                "unused-file"
+            },
+            message: if u.mentioned {
+                format!("リンクはありませんが、名前がどこかに書かれています（{size}）")
+            } else {
+                format!("どこからも使われていません（{size}）")
+            },
+        }
+    };
+    unused::find(vault).into_iter().map(issue).collect()
 }
 
 pub fn run(vault: &Vault, orphans: bool) -> Vec<Issue> {

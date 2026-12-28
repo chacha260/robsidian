@@ -112,6 +112,9 @@ enum Cmd {
         /// 孤立ノートも警告する
         #[arg(long)]
         orphans: bool,
+        /// どこからも使われていない添付ファイルも警告する
+        #[arg(long)]
+        unused_files: bool,
         /// 警告もエラーとして扱う（終了コード1にする）
         #[arg(long)]
         strict: bool,
@@ -599,8 +602,15 @@ fn run(cli: Cli) -> Result<()> {
                 }
             }
         }
-        Cmd::Lint { orphans, strict } => {
-            let issues = lint::run(&vault, orphans);
+        Cmd::Lint {
+            orphans,
+            unused_files,
+            strict,
+        } => {
+            let mut issues = lint::run(&vault, orphans);
+            if unused_files {
+                issues.extend(lint::unused_files(&vault));
+            }
             let errors = issues
                 .iter()
                 .filter(|i| i.level == lint::Level::Error)

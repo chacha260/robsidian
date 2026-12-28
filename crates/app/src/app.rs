@@ -15,6 +15,7 @@ use crate::preview;
 use crate::props_ui::PropsPanel;
 use crate::settings::SettingsView;
 use crate::sidebar;
+use crate::unused_view::{self, UnusedView};
 use crate::vim::{self, Vim};
 use crate::workspace::{self, Workspace};
 use chrono::Datelike as _;
@@ -100,6 +101,7 @@ enum Command {
     /// カーソルのある表の、行と列の操作
     Table(Op),
     RenameHeading,
+    UnusedFiles,
 }
 
 const CTRL: Modifiers = Modifiers::COMMAND;
@@ -129,6 +131,7 @@ impl Command {
             Command::ReopenTab => "reopen closed tab undo close",
             Command::TogglePin => "pin unpin tab",
             Command::RenameHeading => "rename heading",
+            Command::UnusedFiles => "unused attachments files clean up orphan images",
             Command::NextTab => "next tab",
             Command::PrevTab => "previous prev tab",
             Command::ToggleView => "toggle view mode live source preview split",
@@ -358,6 +361,7 @@ const COMMANDS: &[CommandEntry] = &[
         "見出しを改名（リンクも書き換える）",
         None,
     ),
+    (Command::UnusedFiles, "使っていない添付ファイルの整理", None),
     (Command::InsertTable, "表を挿入", None),
     (Command::Table(Op::RowAbove), "表: 上に行を追加", None),
     (Command::Table(Op::RowBelow), "表: 下に行を追加", None),
@@ -924,6 +928,8 @@ pub struct App {
     calendar_month: chrono::NaiveDate,
     calendar_marks: Option<((u64, chrono::NaiveDate), CalendarMarks)>,
     tag_tree: Option<(u64, Vec<sidebar::TagNode>)>,
+    /// 使っていない添付ファイルの一覧
+    unused: Option<UnusedView>,
     /// 閉じたタブ（新しいものが後ろ）
     closed: Vec<ClosedTab>,
     /// OS から落とされて、まだ行き先の決まっていないファイル
@@ -1048,6 +1054,7 @@ impl App {
                 .unwrap_or_default(),
             calendar_marks: None,
             tag_tree: None,
+            unused: None,
             closed: Vec::new(),
             dropped: None,
             landing: Vec::new(),
@@ -2061,6 +2068,17 @@ impl App {
                 }
             }
             Command::ReopenTab => self.reopen_tab(),
+            Command::UnusedFiles => {
+                self.save_all();
+                if let Some(vault) = self.vault.as_mut() {
+                    // 外部で足された埋め込みを見落とさないように、読み直してから探す
+                    vault.rescan();
+                    self.generation += 1;
+                    let files = robsidian_core::unused::find(vault);
+                    self.unused = Some(UnusedView::new(files));
+                }
+                self.sync_tabs();
+            }
             Command::TogglePin => {
                 if let Some(path) = current {
                     self.panes.toggle_pin(&path);
@@ -3048,6 +3066,21 @@ impl App {
             }
             Some(false) => self.commit_message = None,
             None => {}
+        }
+    }
+
+    fn unused_ui(&mut self, ctx: &egui::Context) {
+        let (Some(view), Some(vault)) = (self.unused.as_mut(), self.vault.as_ref()) else {
+            return;
+        };
+        match view.show(ctx, vault) {
+            None => {}
+            Some(unused_view::Outcome::Close) => self.unused = None,
+            Some(unused_view::Outcome::Open(path)) => self.open_external(&path, ctx),
+            Some(unused_view::Outcome::Delete(paths)) => {
+                self.unused = None;
+                self.delete(&paths);
+            }
         }
     }
 
@@ -9025,6 +9058,7 @@ impl App {
         self.palette_ui(&ctx, &mut actions);
         self.dialog_ui(&ctx);
         self.history_ui(&ctx);
+        self.unused_ui(&ctx);
         self.external_ui(&ctx);
         self.settings_ui(&ctx);
         self.file_dialog.update(&ctx);
