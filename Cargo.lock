@@ -2865,9 +2865,10 @@ checksum = "19b30a45b0cd0bcca8037f3d0dc3421eaf95327a17cad11964fb8179b4fc4832"
 
 [[package]]
 name = "robsidian"
-version = "0.2.22"
+version = "0.2.23"
 dependencies = [
  "anyhow",
+ "arboard",
  "chrono",
  "cpal",
  "dirs",
@@ -2895,7 +2896,7 @@ dependencies = [
 
 [[package]]
 name = "robsidian-cli"
-version = "0.2.22"
+version = "0.2.23"
 dependencies = [
  "anyhow",
  "chrono",
@@ -2908,7 +2909,7 @@ dependencies = [
 
 [[package]]
 name = "robsidian-core"
-version = "0.2.22"
+version = "0.2.23"
 dependencies = [
  "aho-corasick",
  "anyhow",

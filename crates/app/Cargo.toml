@@ -27,6 +27,8 @@ trash = "5"
 dirs = "6"
 # フォントの縦の寸法を読む（egui が使うのと同じ版。ベースラインをそろえるため）
 skrifa = { version = "0.44", default-features = false, features = ["std"] }
+# 貼り付けで、クリップボードの HTML を読む（egui は文字と画像だけを読む。同じ版をそろえる）
+arboard = { version = "3.7", default-features = false, features = ["wayland-data-control"] }
 cpal = "0.18.2"
 hound = "3.5.1"
 

@@ -71,3 +71,5 @@ Table.Format
 GitCommit
 GitPull
 GitPush
+PastePlain
+CopyUrl

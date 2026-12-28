@@ -75,7 +75,8 @@ fn refused(key: KeyboardShortcut) -> Option<&'static str> {
         return Some("Ctrl か Alt と組み合わせるか、F1 などのキーにしてください");
     }
     let edit = [Key::A, Key::C, Key::V, Key::X, Key::Y, Key::Z];
-    if m.command && !m.alt && edit.contains(&key.logical_key) {
+    let plain_paste = m.shift && key.logical_key == Key::V;
+    if m.command && !m.alt && !plain_paste && edit.contains(&key.logical_key) {
         return Some("コピーや「元に戻す」などの、文字の編集に使うキーです");
     }
     None

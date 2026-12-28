@@ -2,6 +2,7 @@
 
 use crate::config::{Config, Features, ViewMode, FEATURES};
 use eframe::egui::{self, RichText, Slider};
+use robsidian_core::uri::SCHEMES;
 use robsidian_core::Vault;
 
 /// 設定画面で起きた、App側で反映が必要な変更。
@@ -33,6 +34,9 @@ pub struct SettingsView {
     /// プラグインの一覧（catalog.json）を探す欄
     catalog: CatalogState,
     pub shortcuts: crate::shortcuts::Editor,
+    /// `uri::SCHEMES` を、このアプリで開くように登録しているか
+    links: [bool; 2],
+    link_error: Option<String>,
 }
 
 /// プラグインの一覧を探す欄の状態。読み込みと導入は別スレッドで行う
@@ -59,6 +63,32 @@ impl SettingsView {
             font_input: cfg.font_path.clone(),
             catalog: CatalogState::default(),
             shortcuts: Default::default(),
+            links: SCHEMES.map(crate::url_scheme::registered),
+            link_error: None,
+        }
+    }
+
+    /// `robsidian://` などを、このアプリで開くようにする
+    fn links_ui(&mut self, ui: &mut egui::Ui) {
+        let hints = [
+            "ブラウザやほかのアプリのリンクから、開いたことのある vault のノートを開きます。ノートを書き換えることはありません",
+            "Obsidian のために作られたリンクも、このアプリで開きます。Obsidian も使っているなら、オフのままにしてください",
+        ];
+        for (i, scheme) in SCHEMES.iter().enumerate() {
+            let mut on = self.links[i];
+            let label = format!("{scheme}:// のリンクを、このアプリで開く");
+            if ui
+                .checkbox(&mut on, label)
+                .on_hover_text(hints[i])
+                .changed()
+            {
+                let result = crate::url_scheme::set(scheme, on);
+                self.link_error = result.err().map(|e| format!("登録を変えられません: {e:#}"));
+                self.links[i] = crate::url_scheme::registered(scheme);
+            }
+        }
+        if let Some(e) = &self.link_error {
+            ui.colored_label(ui.visuals().warn_fg_color, e);
         }
     }
 
@@ -170,6 +200,8 @@ impl SettingsView {
                         cfg.helix = style == 2;
                     });
                 ui.checkbox(&mut cfg.smart_lists, "Enterでリストを続け、Tabで字下げする（表の中では、下 / 次のセルへ移る）");
+                    ui.checkbox(&mut cfg.paste_html, "Web ページや Word などからの貼り付けを Markdown にする")
+                        .on_hover_text("見出し・リスト・リンク・表などを残します。Ctrl+Shift+V なら、いつも文字だけを貼り付けます");
                     ui.checkbox(&mut cfg.auto_pair, "括弧を自動で閉じ、選択範囲を記号で囲む");
                     ui.horizontal(|ui| {
                         ui.label("自動保存までの時間");
@@ -256,6 +288,11 @@ impl SettingsView {
                         });
                     if cfg.history_versions == 0 {
                         ui.colored_label(ui.visuals().warn_fg_color, "履歴を残しません");
+                    }
+
+                    if crate::url_scheme::SUPPORTED {
+                        section(ui, "ほかのアプリからのリンク");
+                        self.links_ui(ui);
                     }
 
                     section(ui, "更新");

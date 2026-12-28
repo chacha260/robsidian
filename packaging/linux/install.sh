@@ -9,7 +9,7 @@ desktop="$data/applications/robsidian.desktop"
 icon="$data/icons/hicolor/256x256/apps/robsidian.png"
 
 if [ "${1:-}" = "--uninstall" ]; then
-  rm -f "$bin/robsidian" "$bin/rob" "$desktop" "$icon"
+  rm -f "$bin/robsidian" "$bin/rob" "$desktop" "$icon" "$data/applications/"robsidian-link-*.desktop
   echo "外しました（ノートと設定は残っています）"
   exit
 fi

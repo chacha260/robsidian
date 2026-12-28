@@ -26,6 +26,7 @@ use eframe::egui::{self, Align, Align2, Key, Layout, Modifiers, RichText, Scroll
 use egui_commonmark::{CommonMarkCache, CommonMarkViewer};
 use notify::Watcher as _;
 use robsidian_core::table::{self, Op};
+use robsidian_core::uri;
 use robsidian_core::usercmd::{self, Input, Output, UserCommand};
 use robsidian_core::vault::{file_name, is_note_path, parent_dir};
 use robsidian_core::{block, parse, search, Heading, Mention, NoteHit, Vault};
@@ -581,6 +582,12 @@ pub struct App {
     unused: Option<UnusedView>,
     replace_all: Option<ReplaceView>,
     updates: crate::updates::Updates,
+    /// もう一度起動したときの頼みを受ける
+    server: Option<crate::instance::Server>,
+    /// クリップボードの HTML を読む（テストで差し替える）
+    read_html: fn() -> Option<String>,
+    /// 0 でなければ、届いた貼り付けは文字だけにする（あと何フレームか）
+    plain_paste: u8,
     /// コマンドのキー（`cfg.shortcuts` を反映したもの）
     keys: crate::shortcuts::Keys,
     /// 閉じたタブ（新しいものが後ろ）
@@ -677,9 +684,142 @@ pub struct App {
     related: Option<(u64, String, Instant, Vec<robsidian_core::related::Related>)>,
 }
 
+/// 起動のしかた: `robsidian [vault のフォルダ | robsidian://…]`
+pub struct Start {
+    cfg: Config,
+    vault: Option<PathBuf>,
+    url: Option<String>,
+}
+
+impl Start {
+    pub fn new(arg: Option<std::ffi::OsString>, cfg: Config) -> Self {
+        let url = arg.as_ref().and_then(|a| a.to_str());
+        let url = url.filter(|s| uri::is_link(s)).map(str::to_string);
+        let vault = match &url {
+            Some(url) => uri::parse(url).and_then(|l| known_vault(&cfg, &l)),
+            None => arg.map(PathBuf::from),
+        };
+        Self { cfg, vault, url }
+    }
+
+    /// 起動中の窓に頼むこと
+    pub fn request(&self) -> crate::instance::Request {
+        let here = self.vault.as_ref();
+        crate::instance::Request {
+            // 相手と作業フォルダが違っていても通じるように
+            vault: here.map(|v| std::path::absolute(v).unwrap_or_else(|_| v.clone())),
+            url: self.url.clone(),
+        }
+    }
+}
+
+/// リンクの指す vault。開いたことのあるものだけ
+fn known_vault(cfg: &Config, link: &uri::Link) -> Option<PathBuf> {
+    let mut known = cfg.recent_vaults.iter();
+    match (&link.vault, &link.path) {
+        (Some(name), _) => known.find(|v| vault_name(v) == name.as_str()).cloned(),
+        (None, Some(path)) => known
+            .filter(|v| std::path::Path::new(path).starts_with(v))
+            .max_by_key(|v| v.components().count())
+            .cloned(),
+        (None, None) => None,
+    }
+}
+
+fn vault_name(root: &std::path::Path) -> std::borrow::Cow<'_, str> {
+    root.file_name().unwrap_or_default().to_string_lossy()
+}
+
+/// クリップボードの HTML（書式付きのコピー）
+fn clipboard_html() -> Option<String> {
+    arboard::Clipboard::new().ok()?.get().html().ok()
+}
+
 impl App {
-    pub fn new(cc: &eframe::CreationContext<'_>, vault_arg: Option<PathBuf>) -> Self {
-        Self::with_config(&cc.egui_ctx, Config::load(), vault_arg)
+    pub fn new(cc: &eframe::CreationContext<'_>, start: Start) -> Self {
+        let ctx = &cc.egui_ctx;
+        let mut app = Self::with_config(ctx, start.cfg, start.vault);
+        let wake = ctx.clone();
+        // 受け取れなくても、アプリは使える（もう一度起動したときに、新しい窓が開くだけ）
+        app.server = crate::config::run_dir()
+            .and_then(|d| crate::instance::Server::start(&d, move || wake.request_repaint()).ok());
+        if let (Some(server), Some(vault)) = (&app.server, &app.vault) {
+            server.set_vault(vault.root());
+        }
+        if let Some(url) = start.url {
+            app.open_link(&url, ctx);
+        }
+        app
+    }
+
+    /// `robsidian://` のリンクを開く。ほかのアプリや Web ページからも届くので、
+    /// 今の vault の中を見せるだけで、書き換えや、ほかのアプリの起動はしない
+    fn open_link(&mut self, url: &str, ctx: &egui::Context) {
+        let Some(link) = uri::parse(url) else {
+            return self.toast(format!("読めないリンクです: {url}"));
+        };
+        let Some(vault) = &self.vault else {
+            return self.toast("vault を開いてから、もう一度リンクを開いてください");
+        };
+        let mut wrong = None;
+        if let Some(name) = link
+            .vault
+            .filter(|n| vault_name(vault.root()) != n.as_str())
+        {
+            wrong = Some(format!(
+                "リンクの vault「{name}」は、いま開いているものと違います"
+            ));
+        }
+        let mut action = link.action;
+        if let Some(path) = link.path {
+            match vault.rel(std::path::Path::new(&path)) {
+                Some(rel) => action = uri::Action::Open(Some(rel)),
+                None => wrong = Some("リンクの指す場所は、いま開いている vault の外です".into()),
+            }
+        }
+        if let Some(message) = wrong {
+            return self.toast(message);
+        }
+        match action {
+            uri::Action::Open(None) => {}
+            uri::Action::Open(Some(file)) => {
+                let (target, heading) = match file.split_once('#') {
+                    Some((t, h)) => (t.trim(), Some(h)),
+                    None => (file.trim(), None),
+                };
+                let note = vault.resolve(target, "").map(str::to_string);
+                let other = vault.resolve_file(target, "").map(str::to_string);
+                if let Some(path) = note {
+                    self.open_note(&path, None);
+                    if let Some(heading) = heading {
+                        self.jump_to_heading(&path, heading);
+                    }
+                } else if let Some(path) =
+                    other.filter(|f| f.ends_with(".canvas") || f.ends_with(".base"))
+                {
+                    self.apply(Action::OpenExternal(path), ctx);
+                } else {
+                    self.toast(format!("ノートが見つかりません: {target}"));
+                }
+            }
+            uri::Action::Search(query) => {
+                self.search_query = query;
+                self.run(Command::SearchAll, ctx);
+            }
+            uri::Action::Other(name) => {
+                self.toast(format!("この操作（{name}）は、リンクからは行えません"));
+            }
+        }
+    }
+
+    /// もう一度起動したときや、リンクを開いたときの頼みを受ける
+    fn receive_requests(&mut self, ctx: &egui::Context) {
+        while let Some(request) = self.server.as_ref().and_then(|s| s.try_recv()) {
+            crate::instance::raise(ctx);
+            if let Some(url) = request.url {
+                self.open_link(&url, ctx);
+            }
+        }
     }
 
     fn with_config(ctx: &egui::Context, cfg: Config, vault_arg: Option<PathBuf>) -> Self {
@@ -711,6 +851,9 @@ impl App {
             unused: None,
             replace_all: None,
             updates: Default::default(),
+            server: None,
+            read_html: if cfg!(test) { || None } else { clipboard_html },
+            plain_paste: 0,
             keys,
             closed: Vec::new(),
             dropped: None,
@@ -833,6 +976,9 @@ impl App {
         match Vault::open(&path) {
             Ok(vault) => {
                 self.cfg.remember_vault(vault.root().to_path_buf());
+                if let Some(server) = &self.server {
+                    server.set_vault(vault.root());
+                }
                 self.tabs.clear();
                 self.active = 0;
                 self.watcher = None;
@@ -1189,9 +1335,9 @@ impl App {
         }
     }
 
-    fn follow_link(&mut self, target: &str, from: &str) {
+    fn follow_link(&mut self, target: &str, from: &str, ctx: &egui::Context) {
         if editor::is_url(target) {
-            return self.open_url(target);
+            return self.open_url(target, ctx);
         }
         let (target, heading) = match target.split_once('#') {
             Some((t, h)) => (t.trim(), Some(h)),
@@ -1450,7 +1596,10 @@ impl App {
     }
 
     /// URL を既定のブラウザで開く
-    fn open_url(&mut self, url: &str) {
+    fn open_url(&mut self, url: &str, ctx: &egui::Context) {
+        if uri::is_link(url) {
+            return self.open_link(url, ctx);
+        }
         if !crate::open::url(url) {
             self.toast(format!("開けない URL です: {url}"));
         }
@@ -1810,7 +1959,7 @@ impl App {
                         editor::follow_at(&tab.text, tab.cursor.min(tab.text.len()))
                     {
                         let from = tab.path.clone();
-                        self.follow_link(&target, &from);
+                        self.follow_link(&target, &from, ctx);
                     }
                 }
             }
@@ -1862,6 +2011,17 @@ impl App {
                 bar.show_replace |= cmd == Command::Replace;
             }
             Command::FindNext | Command::FindPrev => self.find_step(cmd == Command::FindNext),
+            Command::PastePlain => {
+                // 頼んだ貼り付けは、このあとのフレームで届く
+                self.plain_paste = 3;
+                ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaste);
+            }
+            Command::CopyUrl => {
+                if let (Some(vault), Some(note)) = (&self.vault, current) {
+                    ctx.copy_text(uri::to_note(&vault_name(vault.root()), &note));
+                    self.toast("リンクをコピーしました");
+                }
+            }
             Command::Settings => self.settings = Some(SettingsView::new(&self.cfg)),
             Command::ToggleSplit => self.split_pane(crate::panes::Dir::Row),
             Command::SplitDown => self.split_pane(crate::panes::Dir::Column),
@@ -4148,7 +4308,7 @@ impl App {
             }
             Action::OpenExternal(path) => self.open_external(&path),
             Action::ReplaceAll(text) => self.open_replace_all(text),
-            Action::FollowLink { target, from } => self.follow_link(&target, &from),
+            Action::FollowLink { target, from } => self.follow_link(&target, &from, ctx),
             Action::PlayAudio(path) => self.toggle_audio(&path),
             Action::RunPlugin(pi, ci) => self.run_plugin(pi, ci, ctx),
             Action::NewCanvas => {
@@ -5587,6 +5747,8 @@ impl App {
             query_heights,
             query_results,
             generation,
+            read_html,
+            plain_paste,
             find: find_bar,
             vim: vim_state,
             theme,
@@ -5780,6 +5942,13 @@ impl App {
                 ..editor::byte_of_char(&tab.text, chars.end);
             let text = &tab.text;
             let (smart_lists, auto_pair) = (cfg.smart_lists, cfg.auto_pair);
+            // 書式付きのコピーなら、Markdown にしたもの
+            let markdown = |pasted: &str| {
+                if !cfg.paste_html || *plain_paste > 0 {
+                    return None;
+                }
+                robsidian_core::html::to_markdown(&read_html()?, pasted)
+            };
             let picked = ctx.input_mut(|input| {
                 take_edit_event(&mut input.events, deferred_events, |key| match key {
                     EditKey::Enter if !smart_lists => None,
@@ -5804,6 +5973,7 @@ impl App {
                     }
                     EditKey::Type(ch) => edit::on_type(text, sel.clone(), *ch).map(Some),
                     EditKey::Paste(pasted) => edit::paste_url(text, sel.clone(), pasted)
+                        .or_else(|| edit::paste_markdown(text, sel.clone(), &markdown(pasted)?))
                         .or_else(|| table::paste_tsv(text, sel.clone(), pasted))
                         .map(Some),
                     EditKey::PasteImage(_) => Some(None),
@@ -8741,6 +8911,11 @@ impl eframe::App for App {
         }
     }
 
+    /// 窓が隠れていても呼ばれる
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.receive_requests(ctx);
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let frame_start = std::time::Instant::now();
         self.ui_inner(ui);
@@ -8763,6 +8938,7 @@ impl App {
             self.poll_external(&ctx);
         }
         self.updates.poll(&mut self.cfg, &ctx);
+        self.plain_paste = self.plain_paste.saturating_sub(1);
         self.apply_style(&ctx);
         if self.slideshow.is_some() {
             self.slides_ui(ui, &ctx);
@@ -8893,7 +9069,7 @@ impl App {
             });
         });
         for url in urls {
-            self.open_url(&url);
+            self.open_url(&url, &ctx);
         }
         self.persist_session();
         if !self.deferred_events.is_empty() {
