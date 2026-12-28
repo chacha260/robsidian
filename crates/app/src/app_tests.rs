@@ -365,3 +365,212 @@ fn folded_headings_are_stepped_over_and_opened_by_jumps() {
     ui.frames(2);
     assert_eq!(hidden(&mut ui), 1);
 }
+
+/// ファイル一覧の操作
+mod files {
+    use super::*;
+    use egui_kittest::kittest::Queryable as _;
+
+    impl Ui {
+        /// 一覧の行の場所（ノートを開いているとタブにも同じ名前があるので、左側のものを探す）
+        fn row(&self, name: &str) -> egui::Pos2 {
+            self.h
+                .query_all_by_label(name)
+                .map(|n| n.rect())
+                .find(|r| r.right() < 320.0 && r.top() > 50.0)
+                .unwrap_or_else(|| panic!("{name} が一覧に無い"))
+                .center()
+        }
+
+        fn listed(&self, name: &str) -> bool {
+            self.h
+                .query_all_by_label(name)
+                .any(|n| n.rect().right() < 320.0 && n.rect().top() > 50.0)
+        }
+
+        fn click(&mut self, name: &str, modifiers: Modifiers) {
+            let pos = self.row(name);
+            self.h.event(egui::Event::PointerMoved(pos));
+            self.h.event(egui::Event::ModifiersChanged(modifiers));
+            for pressed in [true, false] {
+                self.h.event(egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers,
+                });
+                self.frames(1);
+            }
+            self.h.event(egui::Event::ModifiersChanged(Modifiers::NONE));
+            self.settle();
+        }
+
+        /// アニメーションが終わるまで進める
+        fn settle(&mut self) {
+            self.frames(40);
+        }
+
+        fn drag(&mut self, from: egui::Pos2, to: egui::Pos2) {
+            self.h.drag_at(from);
+            self.frames(1);
+            for t in [0.3, 0.7, 1.0] {
+                self.h.hover_at(from + (to - from) * t);
+                self.frames(1);
+            }
+            self.frames(1);
+            self.h.drop_at(to);
+            self.settle();
+        }
+
+        fn exists(&self, path: &str) -> bool {
+            self.dir.path().join(path).exists()
+        }
+    }
+
+    #[derive(Debug)]
+    struct File(PathBuf);
+
+    impl egui::DroppedFile for File {
+        fn path(&self) -> &std::path::Path {
+            &self.0
+        }
+
+        fn bytes(&self) -> Result<Vec<u8>, String> {
+            std::fs::read(&self.0).map_err(|e| e.to_string())
+        }
+    }
+
+    #[test]
+    fn dragging_moves_and_keeps_links() {
+        let mut ui = Ui::new(&[
+            ("a.md", "[m](b.md)"),
+            ("b.md", "本文"),
+            ("c.md", ""),
+            ("箱/x.md", ""),
+        ]);
+        ui.open("b.md", 0);
+        let (b, dir) = (ui.row("b"), ui.row("箱"));
+        ui.drag(b, dir);
+        assert!(ui.exists("箱/b.md") && !ui.exists("b.md"));
+        assert_eq!(ui.paths(), ["箱/b.md"]);
+        assert_eq!(
+            ui.app().vault.as_ref().unwrap().note("a.md").unwrap().text,
+            "[m](箱/b.md)"
+        );
+        // 選んだものは、まとめて動く。何もない所に落とすと、いちばん上に移る
+        ui.click("a", Modifiers::COMMAND);
+        ui.click("c", Modifiers::COMMAND);
+        assert_eq!(ui.paths(), ["箱/b.md"], "選んだだけでは開かない");
+        let (c, dir) = (ui.row("c"), ui.row("箱"));
+        ui.drag(c, dir);
+        assert!(ui.exists("箱/a.md") && ui.exists("箱/c.md"));
+        assert!(ui.app().files.selected.is_empty());
+        let b = ui.row("b");
+        ui.drag(b, egui::pos2(150.0, 700.0));
+        assert!(ui.exists("b.md") && !ui.exists("箱/b.md"));
+        // 同じ名前があれば、何も動かない
+        std::fs::write(ui.dir.path().join("箱/b.md"), "別").unwrap();
+        let (b, dir) = (ui.row("b"), ui.row("箱"));
+        ui.drag(b, dir);
+        assert!(ui.exists("b.md"));
+        assert_eq!(
+            std::fs::read_to_string(ui.dir.path().join("箱/b.md")).unwrap(),
+            "別"
+        );
+    }
+
+    #[test]
+    fn clicks_select_ranges() {
+        let mut ui = Ui::new(&[("a.md", ""), ("b.md", ""), ("c.md", ""), ("d/x.md", "")]);
+        let picked = |ui: &mut Ui| {
+            let list: Vec<String> = ui.app().files.selected.iter().cloned().collect();
+            list.join(" ")
+        };
+        ui.click("a", Modifiers::NONE);
+        assert_eq!(ui.paths(), ["a.md"]);
+        ui.click("c", Modifiers::SHIFT);
+        assert_eq!(picked(&mut ui), "a.md b.md c.md");
+        ui.click("b", Modifiers::COMMAND);
+        assert_eq!(picked(&mut ui), "a.md c.md");
+        // フォルダは、選ぶだけで開かない
+        ui.click("d", Modifiers::COMMAND);
+        assert_eq!(picked(&mut ui), "a.md c.md d");
+        assert!(!ui.listed("x"));
+        ui.click("d", Modifiers::NONE);
+        assert_eq!(picked(&mut ui), "");
+        assert!(ui.listed("x"));
+        assert_eq!(ui.paths(), ["a.md"]);
+    }
+
+    #[test]
+    fn opening_a_note_reveals_it() {
+        let files = [("a.md", ""), ("d/e/x.md", "")];
+        let mut ui = Ui::new(&files);
+        assert!(!ui.listed("x"));
+        ui.open("d/e/x.md", 0);
+        ui.settle();
+        assert!(ui.listed("x"));
+        let mut ui = Ui::with(&files, |c| c.reveal_active = false);
+        ui.open("d/e/x.md", 0);
+        ui.settle();
+        assert!(!ui.listed("x"));
+    }
+
+    #[test]
+    fn sorted_by_name_or_time() {
+        let mut ui = Ui::new(&[("a.md", ""), ("b.md", ""), ("c.png", "")]);
+        for (path, secs) in [("a.md", 200), ("b.md", 300), ("c.png", 100)] {
+            let file = std::fs::File::options()
+                .write(true)
+                .open(ui.dir.path().join(path))
+                .unwrap();
+            file.set_modified(std::time::UNIX_EPOCH + Duration::from_secs(secs))
+                .unwrap();
+        }
+        let app = ui.app();
+        app.vault.as_mut().unwrap().rescan();
+        app.generation += 1;
+        let mut order = |sort: FileSort| {
+            ui.app().cfg.file_sort = sort;
+            ui.frames(2);
+            let mut names = ["a", "b", "c.png"];
+            names.sort_by(|a, b| ui.row(a).y.total_cmp(&ui.row(b).y));
+            names.join(" ")
+        };
+        assert_eq!(order(FileSort::Name), "a b c.png");
+        assert_eq!(order(FileSort::NameDesc), "c.png b a");
+        assert_eq!(order(FileSort::Modified), "b a c.png");
+        assert_eq!(order(FileSort::ModifiedAsc), "c.png a b");
+    }
+
+    #[test]
+    fn files_dropped_from_the_os() {
+        let mut ui = Ui::new(&[("a.md", "前後"), ("箱/x.md", "")]);
+        let out = tempfile::tempdir().unwrap();
+        let pic = out.path().join("図.png");
+        std::fs::write(&pic, "png").unwrap();
+        let drop_file = |ui: &mut Ui, pos: Option<egui::Pos2>| {
+            let file = std::sync::Arc::new(File(pic.clone()));
+            ui.h.input_mut().dropped_files.push(file);
+            ui.frames(1);
+            match pos {
+                Some(pos) => ui.h.event(egui::Event::PointerMoved(pos)),
+                // ポインタの場所が届かなければ、しばらく待ってから、本文に落ちたものとして扱う
+                None => std::thread::sleep(Duration::from_millis(550)),
+            }
+            ui.settle();
+        };
+        ui.open("a.md", "前".len());
+        drop_file(&mut ui, None);
+        assert_eq!(ui.text(), "前![[図.png]]後");
+        assert!(ui.exists("図.png"));
+        // 同名があれば、番号を付ける
+        drop_file(&mut ui, Some(egui::pos2(700.0, 400.0)));
+        assert_eq!(ui.text(), "前![[図.png]]![[図 1.png]]後");
+        // 一覧のフォルダの上なら、そこに写すだけ
+        let dir = ui.row("箱");
+        drop_file(&mut ui, Some(dir));
+        assert!(ui.exists("箱/図.png"));
+        assert_eq!(ui.text(), "前![[図.png]]![[図 1.png]]後");
+    }
+}

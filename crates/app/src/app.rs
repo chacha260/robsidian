@@ -1,6 +1,6 @@
 //! アプリ本体: 状態管理と画面全体のレイアウト。
 
-use crate::config::{Config, ViewMode};
+use crate::config::{Config, FileSort, ViewMode};
 use crate::edit;
 use crate::editor;
 use crate::external::{self, GitEvent, TrustOutcome};
@@ -30,6 +30,9 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
+
+#[path = "tree.rs"]
+mod tree;
 
 /// 埋め込んだノートの、まだ測っていないときの高さと、描く高さの上限
 const EMBED_ESTIMATE: f32 = 120.0;
@@ -372,6 +375,15 @@ enum Action {
         target: String,
         from: String,
     },
+    /// ファイルやフォルダを、フォルダへ移す
+    MoveFiles(Vec<String>, String),
+    /// OS から落とされたファイルを、フォルダへ写す
+    Import(Vec<PathBuf>, String),
+    /// OS から落とされたファイルを、開いているノートに添付する
+    Attach(Vec<PathBuf>),
+    Duplicate(String),
+    /// OS のファイル一覧で見せる
+    RevealInOs(String),
     /// 残した検索を消す（番号）
     RemoveSearch(usize),
     /// ブロック（最初の行, 文）に `^id` を付ける
@@ -443,7 +455,12 @@ enum Dialog {
         new: String,
     },
     Delete {
-        path: String,
+        paths: Vec<String>,
+    },
+    /// 複数のファイルやフォルダを、フォルダ `dir` へ移す
+    MoveTo {
+        paths: Vec<String>,
+        dir: String,
     },
     /// 選択範囲（または見出しの節）を新しいノートに切り出す
     Extract {
@@ -795,61 +812,6 @@ fn find_block(text: &str, line: usize, label: &str) -> Option<block::Block> {
     Some(same.swap_remove(i))
 }
 
-struct TreeDir {
-    name: String,
-    path: String,
-    dirs: Vec<usize>,
-    files: Vec<(String, String, bool)>,
-}
-
-fn build_tree(vault: &Vault) -> Vec<TreeDir> {
-    fn dir_index(tree: &mut Vec<TreeDir>, map: &mut HashMap<String, usize>, path: &str) -> usize {
-        if let Some(&i) = map.get(path) {
-            return i;
-        }
-        let parent = dir_index(tree, map, parent_dir(path));
-        let i = tree.len();
-        tree.push(TreeDir {
-            name: file_name(path).to_string(),
-            path: path.to_string(),
-            dirs: Vec::new(),
-            files: Vec::new(),
-        });
-        tree[parent].dirs.push(i);
-        map.insert(path.to_string(), i);
-        i
-    }
-
-    let mut tree = vec![TreeDir {
-        name: String::new(),
-        path: String::new(),
-        dirs: Vec::new(),
-        files: Vec::new(),
-    }];
-    let mut map = HashMap::from([(String::new(), 0)]);
-    for dir in vault.dirs() {
-        dir_index(&mut tree, &mut map, dir);
-    }
-    let notes = vault.notes().map(|n| (n.path.as_str(), true));
-    let files = vault.files().map(|f| (f, false));
-    for (path, note) in notes.chain(files) {
-        let i = dir_index(&mut tree, &mut map, parent_dir(path));
-        let name = file_name(path);
-        let name = if note {
-            name.strip_suffix(".md").unwrap_or(name)
-        } else {
-            name
-        };
-        tree[i]
-            .files
-            .push((name.to_string(), path.to_string(), note));
-    }
-    for dir in &mut tree {
-        dir.files.sort_by_cached_key(|f| f.0.to_lowercase());
-    }
-    tree
-}
-
 pub struct App {
     cfg: Config,
     vault: Option<Vault>,
@@ -864,7 +826,11 @@ pub struct App {
     /// 検索の条件の書き間違い
     search_errors: Vec<String>,
     focus_search: bool,
-    tree: Option<(u64, Vec<TreeDir>)>,
+    files: tree::FileList,
+    /// OS から落とされて、まだ行き先の決まっていないファイル
+    dropped: Option<(Vec<PathBuf>, Instant)>,
+    /// このフレームで行き先を決めるファイル
+    landing: Vec<PathBuf>,
     palette: Option<Palette>,
     completion: Option<Completion>,
     completion_dismissed: Option<usize>,
@@ -976,7 +942,9 @@ impl App {
             search_key: None,
             search_errors: Vec::new(),
             focus_search: false,
-            tree: None,
+            files: tree::FileList::default(),
+            dropped: None,
+            landing: Vec::new(),
             palette: None,
             completion: None,
             completion_dismissed: None,
@@ -1702,73 +1670,207 @@ impl App {
     }
 
     fn rename(&mut self, old: &str, new: &str) {
-        self.save_all();
-        let Some(vault) = self.vault.as_mut() else {
+        self.rename_all(&[(old.to_string(), new.to_string())]);
+    }
+
+    /// 選んだファイルとフォルダを、フォルダ `dir` へ移す（リンクは追従する）
+    fn move_files(&mut self, paths: &[String], dir: &str) {
+        let dir = dir.trim().replace('\\', "/");
+        let dir = dir.trim_matches('/');
+        let moves: Vec<(String, String)> = tree::outermost(paths)
+            .into_iter()
+            .filter(|p| parent_dir(p) != dir)
+            .map(|p| {
+                let name = file_name(&p).to_string();
+                let new = if dir.is_empty() {
+                    name
+                } else {
+                    format!("{dir}/{name}")
+                };
+                (p, new)
+            })
+            .collect();
+        if moves
+            .iter()
+            .any(|(old, new)| new.starts_with(&format!("{old}/")))
+        {
+            self.toast("フォルダを、それ自身の中には移せません");
             return;
-        };
-        match vault.rename(old, new) {
-            Ok(done) => {
-                self.generation += 1;
-                let new = new.trim().trim_matches('/');
-                for tab in &mut self.tabs {
-                    if tab.path == old {
-                        tab.path = [new.to_string(), format!("{new}.md")]
-                            .into_iter()
-                            .find(|p| vault.note(p).is_some())
-                            .unwrap_or_else(|| new.to_string());
-                    } else if let Some(rest) =
-                        tab.path.strip_prefix(old).filter(|r| r.starts_with('/'))
-                    {
-                        tab.path = format!("{new}{rest}");
-                    }
-                }
-                let new_path = [new.to_string(), format!("{new}.md")]
-                    .into_iter()
-                    .find(|p| vault.note(p).is_some() || vault.abs(p).is_dir())
-                    .unwrap_or_else(|| new.to_string());
-                self.workspace.renamed(old, &new_path);
-                self.panes
-                    .rename(|p| workspace::moved_path(p, old, &new_path));
-                for (path, _) in self.nav_back.iter_mut().chain(self.nav_forward.iter_mut()) {
-                    if let Some(moved) = workspace::moved_path(path, old, &new_path) {
-                        *path = moved;
-                    }
-                }
-                self.save_workspace();
-                self.sync_tabs();
-                let mut msg = Vec::new();
-                if !done.updated.is_empty() {
-                    msg.push(format!(
-                        "{}件のノートのリンクを更新しました",
-                        done.updated.len()
-                    ));
-                }
-                msg.extend(skipped_message(&done.skipped));
-                if !msg.is_empty() {
-                    self.toast(msg.join("\n"));
-                }
+        }
+        if let Some(vault) = &self.vault {
+            if let Some((_, taken)) = moves.iter().find(|(_, new)| vault.abs(new).exists()) {
+                self.toast(format!("移せません。同じ名前のものがあります: {taken}"));
+                return;
             }
-            Err(e) => self.toast(format!("改名できません: {e:#}")),
+        }
+        if !moves.is_empty() && self.rename_all(&moves) {
+            self.files.selected.clear();
         }
     }
 
-    fn delete(&mut self, path: &str) {
+    /// ファイルとフォルダを移し、開いているタブや履歴を合わせる。移せたら true
+    fn rename_all(&mut self, moves: &[(String, String)]) -> bool {
+        self.save_all();
+        let Some(vault) = self.vault.as_mut() else {
+            return false;
+        };
+        let done = match vault.rename_all(moves) {
+            Ok(done) => done,
+            Err(e) => {
+                self.toast(format!("改名できません: {e:#}"));
+                return false;
+            }
+        };
+        self.generation += 1;
+        for (old, new) in moves {
+            let old = old.trim_matches('/');
+            let new = new.trim().replace('\\', "/");
+            let new = new.trim_matches('/');
+            // `.md` を省いて改名したら、補われている
+            let new = [new.to_string(), format!("{new}.md")]
+                .into_iter()
+                .find(|p| vault.note(p).is_some() || vault.abs(p).exists())
+                .unwrap_or_else(|| new.to_string());
+            for tab in &mut self.tabs {
+                if let Some(moved) = workspace::moved_path(&tab.path, old, &new) {
+                    tab.path = moved;
+                }
+            }
+            self.workspace.renamed(old, &new);
+            self.panes.rename(|p| workspace::moved_path(p, old, &new));
+            for (path, _) in self.nav_back.iter_mut().chain(self.nav_forward.iter_mut()) {
+                if let Some(moved) = workspace::moved_path(path, old, &new) {
+                    *path = moved;
+                }
+            }
+        }
+        self.save_workspace();
+        self.sync_tabs();
+        let mut msg = Vec::new();
+        if let [(_, new)] = moves {
+            if parent_dir(&moves[0].0) != parent_dir(new) {
+                msg.push(format!("移しました: {new}"));
+            }
+        } else {
+            msg.push(format!("{}件を移しました", moves.len()));
+        }
+        if !done.updated.is_empty() {
+            msg.push(format!(
+                "{}件のノートのリンクを更新しました",
+                done.updated.len()
+            ));
+        }
+        msg.extend(skipped_message(&done.skipped));
+        if !msg.is_empty() {
+            self.toast(msg.join("\n"));
+        }
+        true
+    }
+
+    fn delete(&mut self, paths: &[String]) {
         let Some(vault) = self.vault.as_mut() else {
             return;
         };
-        match trash::delete(vault.abs(path)) {
-            Ok(()) => {
-                vault.rescan();
-                self.generation += 1;
+        let mut gone = Vec::new();
+        let mut failed = None;
+        for path in tree::outermost(paths) {
+            match trash::delete(vault.abs(&path)) {
+                Ok(()) => gone.push(path),
+                Err(e) => failed = failed.or(Some(format!("{path}: {e}"))),
+            }
+        }
+        if !gone.is_empty() {
+            vault.rescan();
+            self.generation += 1;
+            for path in &gone {
                 let prefix = format!("{path}/");
                 self.tabs
-                    .retain(|t| t.path != path && !t.path.starts_with(&prefix));
-                self.active = self.active.min(self.tabs.len().saturating_sub(1));
+                    .retain(|t| t.path != *path && !t.path.starts_with(&prefix));
                 self.workspace.removed(path);
-                self.save_workspace();
-                self.toast(format!("ゴミ箱へ移動しました: {path}"));
             }
-            Err(e) => self.toast(format!("ゴミ箱へ移動できません: {e}")),
+            self.active = self.active.min(self.tabs.len().saturating_sub(1));
+            self.save_workspace();
+        }
+        self.toast(match (failed, gone.as_slice()) {
+            (Some(e), _) => format!("ゴミ箱へ移動できません: {e}"),
+            (None, [one]) => format!("ゴミ箱へ移動しました: {one}"),
+            (None, many) => format!("{}件をゴミ箱へ移動しました", many.len()),
+        });
+    }
+
+    /// OS から落とされたファイルを、フォルダ `dir` へ写す
+    fn import_files(&mut self, paths: &[PathBuf], dir: &str) {
+        let Some(vault) = self.vault.as_mut() else {
+            return;
+        };
+        let mut added = 0;
+        let mut failed = None;
+        for path in paths {
+            if vault.rel(path).is_some() {
+                failed = Some("すでに vault の中にあります".to_string());
+                continue;
+            }
+            match vault.import(path, dir) {
+                Ok(_) => added += 1,
+                Err(e) => failed = Some(format!("{e:#}")),
+            }
+        }
+        if added > 0 {
+            self.generation += 1;
+        }
+        self.toast(match failed {
+            Some(e) => format!("{added}件を取り込みました。取り込めないものがあります: {e}"),
+            None => format!("{added}件を取り込みました"),
+        });
+    }
+
+    /// OS から落とされたファイルを添付フォルダに写し、開いているノートのカーソルの位置に埋め込む
+    fn attach_files(&mut self, paths: &[PathBuf], ctx: &egui::Context) {
+        let Some(note) = self.current().map(|t| t.path.clone()) else {
+            return self.import_files(paths, "");
+        };
+        if self.refuse_read_only(&note) {
+            return;
+        }
+        let Some(vault) = self.vault.as_mut() else {
+            return;
+        };
+        let mut links = Vec::new();
+        let mut failed = None;
+        for path in paths {
+            let name = path
+                .file_name()
+                .map_or(String::new(), |n| n.to_string_lossy().into());
+            // vault の中のファイルなら、写さずにそれを指す
+            let rel = match vault.rel(path).filter(|_| path.is_file()) {
+                Some(rel) => Ok(rel),
+                None => {
+                    let to = vault.attachment_path(&note, &name);
+                    vault.import(path, parent_dir(&to))
+                }
+            };
+            match rel {
+                Ok(rel) => links.push(embed_link(vault, &rel, &note)),
+                Err(e) => failed = Some(format!("{e:#}")),
+            }
+        }
+        if !links.is_empty() {
+            self.generation += 1;
+            let tab = &self.tabs[self.active];
+            let at = tab.cursor.min(tab.text.len());
+            let insert = links.join("\n");
+            let end = at + insert.len();
+            self.apply_edit(
+                ctx,
+                &edit::Edit {
+                    range: at..at,
+                    insert,
+                    select: end..end,
+                },
+            );
+        }
+        if let Some(e) = failed {
+            self.toast(format!("添付できないものがあります: {e}"));
         }
     }
 
@@ -1858,7 +1960,7 @@ impl App {
             }
             Command::Delete => {
                 if let Some(path) = current {
-                    self.dialog = Some(Dialog::Delete { path });
+                    self.dialog = Some(Dialog::Delete { paths: vec![path] });
                 }
             }
             Command::History => {
@@ -3016,13 +3118,8 @@ impl App {
             return;
         }
         self.generation += 1;
-        // ファイル名だけで一意に辿れるならObsidianと同じく名前だけで書く
-        let shown = if vault.resolve_file(file_name(&rel), &path) == Some(rel.as_str()) {
-            file_name(&rel).to_string()
-        } else {
-            rel.clone()
-        };
-        self.insert_at_cursor(&format!("![[{shown}]]"));
+        let link = embed_link(vault, &rel, &path);
+        self.insert_at_cursor(&link);
     }
 
     /// 録音を止めて添付フォルダに WAV で保存し、録音を始めたノートに埋め込む。
@@ -4009,6 +4106,31 @@ impl App {
             }
             Action::ClosePane(id) => self.close_pane(id),
             Action::RenameProperty(old, new) => self.rename_property(&old, &new, ctx),
+            Action::MoveFiles(paths, dir) => self.move_files(&paths, &dir),
+            Action::Import(paths, dir) => self.import_files(&paths, &dir),
+            Action::Attach(paths) => self.attach_files(&paths, ctx),
+            Action::Duplicate(path) => {
+                self.save_all();
+                let Some(vault) = self.vault.as_mut() else {
+                    return;
+                };
+                match vault.duplicate(&path) {
+                    Ok(copy) => {
+                        self.generation += 1;
+                        if is_note_path(&copy) {
+                            self.open_note(&copy, None);
+                        }
+                        self.toast(format!("複製しました: {copy}"));
+                    }
+                    Err(e) => self.toast(format!("複製できません: {e:#}")),
+                }
+            }
+            Action::RevealInOs(path) => {
+                let Some(vault) = &self.vault else { return };
+                if !tree::reveal_in_os(&vault.abs(&path)) {
+                    self.toast("OS のファイル一覧を開けません");
+                }
+            }
             Action::RemoveSearch(i) => {
                 if i < self.workspace.searches.len() {
                     self.workspace.searches.remove(i);
@@ -4389,19 +4511,32 @@ impl App {
                     {
                         actions.push(Action::Run(Command::Daily));
                     }
+                    ui.menu_button("並び", |ui| {
+                        for sort in FileSort::ALL {
+                            if ui
+                                .selectable_label(self.cfg.file_sort == sort, sort.label())
+                                .clicked()
+                            {
+                                self.cfg.file_sort = sort;
+                                self.cfg.save();
+                                ui.close();
+                            }
+                        }
+                    })
+                    .response
+                    .on_hover_text("ファイルの並び順");
                 });
                 ui.add_space(2.0);
-                if self
-                    .tree
-                    .as_ref()
-                    .is_none_or(|(g, _)| *g != self.generation)
-                {
-                    self.tree = Some((self.generation, build_tree(vault)));
-                }
-                let Some((_, tree)) = &self.tree else { return };
-                ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-                    tree_ui(ui, tree, 0, active, actions, vault, &mut self.hover_cache);
-                });
+                self.files.show(
+                    ui,
+                    vault,
+                    self.generation,
+                    &self.cfg,
+                    active,
+                    &self.landing,
+                    actions,
+                    &mut self.hover_cache,
+                );
             }
             LeftTab::Search => {
                 let edit = TextEdit::singleline(&mut self.search_query)
@@ -7625,10 +7760,20 @@ impl App {
                         "元: {path}  ・このノートへのリンクは自動で書き換えます"
                     ));
                 }
-                Dialog::Delete { path } => {
+                Dialog::Delete { paths } => {
                     ui.heading("ゴミ箱へ移動");
                     ui.add_space(6.0);
-                    ui.label(format!("「{path}」をゴミ箱へ移動しますか？"));
+                    if let [path] = paths.as_slice() {
+                        ui.label(format!("「{path}」をゴミ箱へ移動しますか？"));
+                    } else {
+                        ui.label(format!("{}件をゴミ箱へ移動しますか？", paths.len()));
+                        path_list(ui, paths);
+                    }
+                }
+                Dialog::MoveTo { paths, dir } => {
+                    let title = format!("{}件を移動", paths.len());
+                    input(ui, &title, "移動先のフォルダ（空ならいちばん上。無ければ作ります）", dir);
+                    path_list(ui, paths);
                 }
                 Dialog::Extract {
                     heading, name, range, ..
@@ -7759,7 +7904,8 @@ impl App {
             Some(Dialog::Rename { path, new }) if !new.trim().is_empty() => {
                 self.rename(&path, &new)
             }
-            Some(Dialog::Delete { path }) => self.delete(&path),
+            Some(Dialog::Delete { paths }) => self.delete(&paths),
+            Some(Dialog::MoveTo { paths, dir }) => self.move_files(&paths, &dir),
             Some(Dialog::Extract {
                 path,
                 range,
@@ -7983,6 +8129,29 @@ struct TabDrag(String, usize);
 const READ_ONLY: &str = "UTF-8 ではないノートは編集できません。先に UTF-8 に変換してください";
 
 /// まとめての書き換えで飛ばしたノートの知らせ
+/// ファイルを埋め込む書き方（ノートは埋め込まず、リンクにする）。
+/// ファイル名だけで一意に辿れるなら、Obsidianと同じく名前だけで書く
+fn embed_link(vault: &Vault, rel: &str, note: &str) -> String {
+    if is_note_path(rel) {
+        let shown = rel.trim_end_matches(".md");
+        let name = file_name(shown);
+        let short = vault.resolve(name, note) == Some(rel);
+        return format!("[[{}]]", if short { name } else { shown });
+    }
+    let short = vault.resolve_file(file_name(rel), note) == Some(rel);
+    format!("![[{}]]", if short { file_name(rel) } else { rel })
+}
+
+/// まとめて扱うものの一覧（長ければ途中まで）
+fn path_list(ui: &mut egui::Ui, paths: &[String]) {
+    for path in paths.iter().take(8) {
+        ui.weak(path);
+    }
+    if paths.len() > 8 {
+        ui.weak(format!("ほか{}件", paths.len() - 8));
+    }
+}
+
 fn skipped_message(skipped: &[(String, String)]) -> Option<String> {
     let (path, why) = skipped.first()?;
     Some(format!(
@@ -8343,85 +8512,6 @@ fn response_focus(output: &egui::text_edit::TextEditOutput) -> bool {
     output.response.response.has_focus()
 }
 
-fn tree_ui(
-    ui: &mut egui::Ui,
-    tree: &[TreeDir],
-    idx: usize,
-    active: Option<&str>,
-    actions: &mut Vec<Action>,
-    vault: &Vault,
-    cache: &mut CommonMarkCache,
-) {
-    for &d in &tree[idx].dirs {
-        let dir = &tree[d];
-        let header = egui::CollapsingHeader::new(&dir.name)
-            .id_salt(("dir", &dir.path))
-            .show(ui, |ui| tree_ui(ui, tree, d, active, actions, vault, cache));
-        header.header_response.context_menu(|ui| {
-            let path = dir.path.clone();
-            if ui.button("ここに新規ノート").clicked() {
-                actions.push(Action::Dialog(Dialog::NewNote {
-                    dir: path.clone(),
-                    name: String::new(),
-                    template: None,
-                }));
-            }
-            if ui.button("ここに新規フォルダ").clicked() {
-                actions.push(Action::Dialog(Dialog::NewFolder {
-                    dir: path.clone(),
-                    name: String::new(),
-                }));
-            }
-            if ui.button("改名/移動…").clicked() {
-                actions.push(Action::Dialog(Dialog::Rename {
-                    new: path.clone(),
-                    path: path.clone(),
-                }));
-            }
-            if ui.button("ゴミ箱へ移動").clicked() {
-                actions.push(Action::Dialog(Dialog::Delete { path }));
-            }
-        });
-    }
-    for (name, path, note) in &tree[idx].files {
-        let text = if *note {
-            RichText::new(name)
-        } else {
-            RichText::new(name).weak()
-        };
-        let mut row = ui.selectable_label(active == Some(path.as_str()), text);
-        // ファイル一覧では、Ctrlを押しているときだけプレビューを出す（一覧を眺めるときに邪魔にならないように）
-        if *note && ui.input(|i| i.modifiers.command) {
-            row = row.on_hover_preview(|ui| hover::note_preview(ui, vault, cache, path, None));
-        }
-        if row.clicked() {
-            actions.push(if *note {
-                Action::Open(path.clone(), None)
-            } else {
-                Action::OpenExternal(path.clone())
-            });
-        }
-        row.context_menu(|ui| {
-            if *note && preview::bookmarks_on() && ui.button("ブックマークに追加 / 解除").clicked()
-            {
-                actions.push(Action::ToggleBookmark(path.clone()));
-            }
-            if *note && preview::file_recovery_on() && ui.button("履歴…").clicked() {
-                actions.push(Action::History(path.clone()));
-            }
-            if ui.button("改名/移動…").clicked() {
-                actions.push(Action::Dialog(Dialog::Rename {
-                    path: path.clone(),
-                    new: path.clone(),
-                }));
-            }
-            if ui.button("ゴミ箱へ移動").clicked() {
-                actions.push(Action::Dialog(Dialog::Delete { path: path.clone() }));
-            }
-        });
-    }
-}
-
 impl eframe::App for App {
     fn raw_input_hook(&mut self, _ctx: &egui::Context, raw_input: &mut egui::RawInput) {
         // ホイールのスクロールを、egui がならして遅らせる前に、すぐ反映される形に直す
@@ -8483,6 +8573,7 @@ impl App {
             }
         });
         let mut actions = Vec::new();
+        self.receive_drop(&ctx);
         if self.palette.is_none() {
             self.shortcuts(&ctx, &mut actions);
             // マウスの「戻る/進む」ボタン
@@ -8550,6 +8641,8 @@ impl App {
             self.central(ui, &mut actions)
         });
 
+        self.os_drop(&ctx, &mut actions);
+
         self.palette_ui(&ctx, &mut actions);
         self.dialog_ui(&ctx);
         self.history_ui(&ctx);
@@ -8567,6 +8660,68 @@ impl App {
         self.persist_session();
         if !self.deferred_events.is_empty() {
             ctx.request_repaint();
+        }
+    }
+
+    /// OS から落とされたファイルを受け取る。ドラッグしている間はポインタの場所が届かない（winit）ので、
+    /// 離した後にポインタの場所が分かるか、少し待つまで、どこに落ちたかを決めない
+    fn receive_drop(&mut self, ctx: &egui::Context) {
+        const WAIT: Duration = Duration::from_millis(500);
+        let (dropped, moved) = ctx.input(|i| {
+            let files = &i.raw.dropped_files;
+            let paths: Vec<PathBuf> = files.iter().map(|f| f.path().to_path_buf()).collect();
+            let moved = |e: &egui::Event| matches!(e, egui::Event::PointerMoved(_));
+            (paths, i.events.iter().any(moved))
+        });
+        // 確認の窓を開いている間は受け取らない
+        if !dropped.is_empty() && self.vault.is_some() && self.dialog.is_none() {
+            let (paths, _) = self
+                .dropped
+                .get_or_insert_with(|| (Vec::new(), Instant::now()));
+            paths.extend(dropped);
+        }
+        if let Some((paths, _)) = self
+            .dropped
+            .take_if(|(_, at)| moved || at.elapsed() >= WAIT)
+        {
+            self.landing = paths;
+        } else if self.dropped.is_some() {
+            ctx.request_repaint_after(WAIT);
+        }
+    }
+
+    /// 一覧の上でなければ、落とされたファイルを開いているノートに添付する。ドラッグ中は案内を出す
+    fn os_drop(&mut self, ctx: &egui::Context, actions: &mut Vec<Action>) {
+        let landing = std::mem::take(&mut self.landing);
+        let imported = actions.iter().any(|a| matches!(a, Action::Import(..)));
+        if !landing.is_empty() && !imported {
+            actions.push(Action::Attach(landing));
+        }
+        let hovering = ctx.input(|i| !i.raw.hovered_files.is_empty());
+        if hovering && self.vault.is_some() && self.dialog.is_none() {
+            let text = match self.current() {
+                Some(tab) => format!(
+                    "離すと「{}」に添付します（左の一覧の上なら、そのフォルダに写します）",
+                    tab.title()
+                ),
+                None => "離すと vault に写します".to_string(),
+            };
+            let rect = ctx.content_rect();
+            let painter = ctx.layer_painter(egui::LayerId::new(
+                egui::Order::Tooltip,
+                egui::Id::unique("os-drop"),
+            ));
+            let style = ctx.global_style();
+            let font = egui::TextStyle::Heading.resolve(&style);
+            let color = style.visuals.strong_text_color();
+            let galley = painter.layout_no_wrap(text, font, color);
+            let back = egui::Rect::from_center_size(
+                egui::pos2(rect.center().x, rect.bottom() - 60.0),
+                galley.size() + egui::vec2(28.0, 18.0),
+            );
+            painter.rect_filled(back, 6.0, style.visuals.window_fill);
+            let at = back.center() - galley.size() * 0.5;
+            painter.galley(at, galley, color);
         }
     }
 

@@ -3,6 +3,40 @@
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
+/// ファイル一覧の並び順
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum FileSort {
+    #[default]
+    Name,
+    NameDesc,
+    Modified,
+    ModifiedAsc,
+    Created,
+    CreatedAsc,
+}
+
+impl FileSort {
+    pub const ALL: [Self; 6] = [
+        Self::Name,
+        Self::NameDesc,
+        Self::Modified,
+        Self::ModifiedAsc,
+        Self::Created,
+        Self::CreatedAsc,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Name => "名前（昇順）",
+            Self::NameDesc => "名前（降順）",
+            Self::Modified => "更新日時（新しい順）",
+            Self::ModifiedAsc => "更新日時（古い順）",
+            Self::Created => "作成日時（新しい順）",
+            Self::CreatedAsc => "作成日時（古い順）",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum ViewMode {
     /// Live Preview: 編集しながら、カーソルの無い行は整形して見せる
@@ -56,6 +90,10 @@ pub struct Config {
     pub readable_width: bool,
     /// マウスホイールのスクロールをなめらかにする（少し遅れて動く）。オフなら回した瞬間に動く
     pub smooth_scroll: bool,
+    /// ファイル一覧の並び順
+    pub file_sort: FileSort,
+    /// ノートを切り替えたら、ファイル一覧でその場所まで開く
+    pub reveal_active: bool,
     pub max_width: f32,
     /// Enterでのリスト継続とTabでの字下げ
     pub smart_lists: bool,
@@ -321,6 +359,8 @@ impl Default for Config {
             font_path: String::new(),
             readable_width: true,
             smooth_scroll: false,
+            file_sort: FileSort::default(),
+            reveal_active: true,
             max_width: 760.0,
             smart_lists: true,
             auto_pair: true,

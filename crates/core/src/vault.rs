@@ -33,6 +33,26 @@ pub struct Note {
     pub encoding: Option<&'static str>,
 }
 
+/// 移すもの1つ（パスは vault からの相対と、実際の場所）
+struct Move {
+    old: String,
+    new: String,
+    from: PathBuf,
+    to: PathBuf,
+    is_dir: bool,
+}
+
+impl Move {
+    /// 移した後の `p` のパス（この移動に関わらなければ None）
+    fn apply(&self, p: &str) -> Option<String> {
+        if p == self.old {
+            return Some(self.new.clone());
+        }
+        let rest = p.strip_prefix(&self.old).filter(|_| self.is_dir)?;
+        rest.starts_with('/').then(|| format!("{}{rest}", self.new))
+    }
+}
+
 /// 複数のノートをまとめて書き換えた結果
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct Rewritten {
@@ -962,39 +982,59 @@ impl Vault {
     /// ノート・添付ファイル・フォルダを移動/改名し、vault内のリンクを追従させる。
     /// 書き換えたノートのパス（移動後）を返す。
     pub fn rename(&mut self, old: &str, new: &str) -> Result<Rewritten> {
-        let old = old.trim_matches('/');
-        let mut new = new.trim().replace('\\', "/").trim_matches('/').to_string();
-        let old_abs = self.checked(old)?;
-        if !old_abs.exists() {
-            bail!("not found: {old}");
+        self.rename_all(&[(old.to_string(), new.to_string())])
+    }
+
+    /// 複数のファイルやフォルダを一度に移す（リンクの書き換えと索引の作り直しは1回で済ませる）。
+    /// 1つでも移せないものがあれば、何も動かさずにエラーにする。
+    pub fn rename_all(&mut self, moves: &[(String, String)]) -> Result<Rewritten> {
+        let mut plan: Vec<Move> = Vec::new();
+        for (old, new) in moves {
+            let old = old.trim_matches('/').to_string();
+            let mut new = new.trim().replace('\\', "/").trim_matches('/').to_string();
+            let from = self.checked(&old)?;
+            if !from.exists() {
+                bail!("not found: {old}");
+            }
+            let is_dir = from.is_dir();
+            if !is_dir && is_note_path(&old) && !is_note_path(&new) {
+                new.push_str(".md");
+            }
+            let to = self.checked(&new)?;
+            if old == new {
+                continue;
+            }
+            if to.exists() && old.to_lowercase() != new.to_lowercase() {
+                bail!("already exists: {new}");
+            }
+            if is_dir && new.starts_with(&format!("{old}/")) {
+                bail!("cannot move a folder into itself");
+            }
+            let same = |m: &Move| m.new.to_lowercase() == new.to_lowercase();
+            if plan.iter().any(same) {
+                bail!("already exists: {new}");
+            }
+            plan.push(Move {
+                old,
+                new,
+                from,
+                to,
+                is_dir,
+            });
         }
-        let is_dir = old_abs.is_dir();
-        if !is_dir && is_note_path(old) && !is_note_path(&new) {
-            new.push_str(".md");
-        }
-        let new_abs = self.checked(&new)?;
-        if old == new {
+        // 一緒に移すフォルダの中のものは、フォルダごと動く
+        let dirs: Vec<String> = plan
+            .iter()
+            .filter(|m| m.is_dir)
+            .map(|m| format!("{}/", m.old))
+            .collect();
+        plan.retain(|m| !dirs.iter().any(|d| m.old.starts_with(d)));
+        if plan.is_empty() {
             return Ok(Rewritten::default());
-        }
-        if new_abs.exists() && old.to_lowercase() != new.to_lowercase() {
-            bail!("already exists: {new}");
-        }
-        if is_dir && new.starts_with(&format!("{old}/")) {
-            bail!("cannot move a folder into itself");
         }
 
         // 旧パス → 新パス
-        let moved = |p: &str| -> Option<String> {
-            if p == old {
-                Some(new.clone())
-            } else if is_dir {
-                p.strip_prefix(old)
-                    .filter(|rest| rest.starts_with('/'))
-                    .map(|rest| format!("{new}{rest}"))
-            } else {
-                None
-            }
-        };
+        let moved = |p: &str| plan.iter().find_map(|m| m.apply(p));
 
         let mut rewrites = self.retarget(&moved);
         // 索引を作った後に外部で変わっていたノートは、読み直してから書き換えを作り直す
@@ -1011,12 +1051,25 @@ impl Vault {
             rewrites = self.retarget(&moved);
         }
 
-        if let Some(parent) = new_abs.parent() {
-            fs::create_dir_all(parent)?;
+        for (i, m) in plan.iter().enumerate() {
+            let step = || -> std::io::Result<()> {
+                if let Some(parent) = m.to.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                fs::rename(&m.from, &m.to)
+            };
+            if let Err(e) = step() {
+                // 途中まで移したものを戻す
+                for done in plan[..i].iter().rev() {
+                    let _ = fs::rename(&done.to, &done.from);
+                }
+                let (old, new) = (&m.old, &m.new);
+                return Err(e).with_context(|| format!("failed to rename {old} -> {new}"));
+            }
         }
-        fs::rename(&old_abs, &new_abs)
-            .with_context(|| format!("failed to rename {old} -> {new}"))?;
-        history::rename(&self.root, old, &new);
+        for m in &plan {
+            history::rename(&self.root, &m.old, &m.new);
+        }
 
         // もう移動は済んでいるので、書けないノートがあっても残りは続ける
         let mut out = Rewritten::default();
@@ -1029,6 +1082,62 @@ impl Vault {
         }
         self.rescan();
         Ok(out)
+    }
+
+    /// ファイルを、同じフォルダに別の名前で写す。写した先のパスを返す
+    pub fn duplicate(&mut self, rel: &str) -> Result<String> {
+        let from = self.checked(rel)?;
+        if !from.is_file() {
+            bail!("not a file: {rel}");
+        }
+        self.import(&from, parent_dir(rel))
+    }
+
+    /// vault の外のファイルを、フォルダ `dir` に写す（同名があれば番号を付ける）。写した先のパスを返す
+    pub fn import(&mut self, src: &Path, dir: &str) -> Result<String> {
+        let name = src.file_name().context("no file name")?.to_string_lossy();
+        // `.` で始まるものは索引に載らないので、写しても見えなくなる
+        if !src.is_file() || name.starts_with('.') {
+            bail!("not a file: {}", src.display());
+        }
+        let rel = self.free_path(dir, &name);
+        let to = self.checked(&rel)?;
+        if let Some(parent) = to.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        // 大きなファイルもあるので、中身は読まずに写す。途中で失敗したものは残さない
+        if let Err(e) = fs::copy(src, &to) {
+            let _ = fs::remove_file(&to);
+            return Err(e).with_context(|| format!("failed to copy {}", src.display()));
+        }
+        self.register_dirs(&rel);
+        if !self.reload(&rel) {
+            self.files.insert(rel.clone());
+            self.rebuild_links();
+        }
+        Ok(rel)
+    }
+
+    /// フォルダ `dir` の中で、まだ使われていないパス（同名があれば番号を付ける）
+    fn free_path(&self, dir: &str, name: &str) -> String {
+        let join = |file: &str| {
+            if dir.is_empty() {
+                file.to_string()
+            } else {
+                format!("{dir}/{file}")
+            }
+        };
+        let (stem, ext) = match name.rsplit_once('.') {
+            Some((stem, ext)) => (stem, format!(".{ext}")),
+            None => (name, String::new()),
+        };
+        let mut candidate = join(name);
+        let mut n = 1;
+        while self.abs(&candidate).exists() {
+            candidate = join(&format!("{stem} {n}{ext}"));
+            n += 1;
+        }
+        candidate
     }
 
     /// ノートやファイルの移動（`moved`: 旧パス → 新パス）に合わせて、リンクを書き換えた本文を作る。
@@ -1397,21 +1506,7 @@ impl Vault {
             }
             Some(s) => s.to_string(),
         };
-        let join = |file: &str| {
-            if folder.is_empty() {
-                file.to_string()
-            } else {
-                format!("{folder}/{file}")
-            }
-        };
-        let (stem, ext) = name.rsplit_once('.').unwrap_or((name, ""));
-        let mut candidate = join(name);
-        let mut n = 1;
-        while self.abs(&candidate).exists() {
-            candidate = join(&format!("{stem} {n}.{ext}"));
-            n += 1;
-        }
-        candidate
+        self.free_path(&folder, name)
     }
 
     /// 添付ファイル（ノート以外）を書き込む。
@@ -1586,6 +1681,71 @@ mod tests {
         let versions = history::list(d.path(), "b.md");
         assert_eq!(versions.len(), 1);
         assert_eq!(versions[0].read().unwrap(), "new [[a]] more\n");
+    }
+
+    #[test]
+    fn moves_many_at_once_or_nothing() {
+        let pair = |a: &str, b: &str| (a.to_string(), b.to_string());
+        let (d, mut v) = vault(&[
+            ("a.md", "[m](b.md) [[c]] ![[p.png]]"),
+            ("b.md", "[m](a.md) [n](dir/x.md)"),
+            ("c.md", "[m](a.md)"),
+            ("p.png", ""),
+            ("dir/x.md", "[m](../b.md)"),
+            ("dst/c.md", ""),
+        ]);
+        // 1つでも移せなければ、何も動かない
+        let clash = [pair("a.md", "dst/a.md"), pair("c.md", "dst/c.md")];
+        assert!(v.rename_all(&clash).is_err());
+        let twice = [pair("a.md", "dst/z.md"), pair("b.md", "dst/Z.md")];
+        assert!(v.rename_all(&twice).is_err());
+        assert!(v
+            .rename_all(&[pair("a.md", "dst/a.md"), pair("ない.md", "x")])
+            .is_err());
+        assert!(v.note("a.md").is_some() && d.path().join("a.md").exists());
+        // 一緒に移すもの同士のリンクも、残るノートのリンクも合う
+        let done = v
+            .rename_all(&[
+                pair("a.md", "dst/a.md"),
+                pair("b.md", "dst/b.md"),
+                pair("p.png", "dst/p.png"),
+                pair("dir", "dst/dir"),
+                pair("dir/x.md", "dst/x.md"),
+            ])
+            .unwrap();
+        assert!(done.skipped.is_empty());
+        let text = |p: &str| v.note(p).unwrap().text.clone();
+        assert_eq!(text("dst/a.md"), "[m](b.md) [[c]] ![[p.png]]");
+        assert_eq!(text("dst/b.md"), "[m](a.md) [n](dir/x.md)");
+        assert_eq!(text("c.md"), "[m](dst/a.md)");
+        // フォルダと、その中のノートを両方選んでいたら、フォルダごと動く
+        assert_eq!(text("dst/dir/x.md"), "[m](../b.md)");
+        assert!(v.note("dst/x.md").is_none());
+    }
+
+    #[test]
+    fn copies_get_free_names() {
+        let (d, mut v) = vault(&[("n/a.md", "x"), ("n/a 1.md", ""), ("n/LICENSE", "l")]);
+        assert_eq!(v.duplicate("n/a.md").unwrap(), "n/a 2.md");
+        assert_eq!(v.note("n/a 2.md").unwrap().text, "x");
+        assert_eq!(v.duplicate("n/LICENSE").unwrap(), "n/LICENSE 1");
+        assert!(v.duplicate("n").is_err());
+        // vault の外から
+        let out = tempfile::tempdir().unwrap();
+        let file = |name: &str| {
+            let p = out.path().join(name);
+            fs::write(&p, "外").unwrap();
+            p
+        };
+        assert_eq!(v.import(&file("p.png"), "新/中").unwrap(), "新/中/p.png");
+        assert!(v.files().any(|f| f == "新/中/p.png"));
+        assert!(v.dirs().any(|f| f == "新"));
+        assert_eq!(v.import(&file("m.md"), "").unwrap(), "m.md");
+        assert_eq!(v.note("m.md").unwrap().text, "外");
+        assert!(v.import(&file(".hidden"), "").is_err());
+        assert!(v.import(out.path(), "").is_err());
+        assert!(v.import(&file("q.png"), "../外").is_err());
+        assert!(d.path().join("n/a 2.md").exists());
     }
 
     fn vault(files: &[(&str, &str)]) -> (tempfile::TempDir, Vault) {

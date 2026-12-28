@@ -94,6 +94,9 @@ impl SettingsView {
                             ui.checkbox(&mut cfg.smooth_scroll, "マウスホイールでなめらかにスクロールする")
                                 .on_hover_text("オンにすると、ホイールを回してから少し遅れて、なめらかに動きます");
                             ui.end_row();
+                            ui.label("ファイル一覧");
+                            ui.checkbox(&mut cfg.reveal_active, "開いたノートの場所まで一覧を開く");
+                            ui.end_row();
                             ui.label("リボン");
                             ui.checkbox(&mut cfg.show_ribbon, "左端にアイコンの列を出す")
                                 .on_hover_text("有効なコアプラグインのアイコンと、設定の歯車を並べます");
