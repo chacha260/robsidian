@@ -319,3 +319,49 @@ fn clicking_a_drawn_table_picks_the_cell() {
         assert_eq!(app.tabs[0].cursor, end, "{button:?}");
     }
 }
+
+#[test]
+fn folded_headings_are_stepped_over_and_opened_by_jumps() {
+    let doc = "前\n# 一\n本文1\n本文2\n# 二\n本文3\n";
+    let mut ui = Ui::new(&[("a.md", doc)]);
+    let at = |s: &str| doc.find(s).unwrap();
+    ui.open("a.md", at("本文2"));
+    let ctx = ui.h.ctx.clone();
+    let hidden = |ui: &mut Ui| ui.app().tabs[0].folds.hidden().len();
+    ui.app().run(Command::Fold(fold::Op::Toggle), &ctx);
+    ui.frames(3);
+    // カーソルは見出しの行の終わりへ出る。下へ動くと、次の見出しへ
+    assert_eq!(
+        (hidden(&mut ui), ui.app().tabs[0].cursor),
+        (1, at("\n本文1"))
+    );
+    ui.keys(&[Key::ArrowDown]);
+    assert_eq!(ui.app().tabs[0].cursor, at("# 二") + "# 二".len());
+    ui.keys(&[Key::ArrowUp]);
+    assert_eq!(ui.app().tabs[0].cursor, at("\n本文1"));
+    ui.keys(&[Key::ArrowRight]);
+    assert_eq!((hidden(&mut ui), ui.app().tabs[0].cursor), (1, at("# 二")));
+    // 上に書き足しても畳んだまま。ファイルには、畳んだことは残らない
+    ui.open("a.md", 0);
+    ui.typing("x");
+    assert_eq!(hidden(&mut ui), 1);
+    assert_eq!(ui.saved("a.md"), format!("x{doc}"));
+    ui.keys(&[Key::Backspace]);
+    assert_eq!(hidden(&mut ui), 1);
+    // 隠れた行への移動では開く
+    let ctx = ui.h.ctx.clone();
+    ui.app().run(Command::Fold(fold::Op::CloseAll), &ctx);
+    ui.frames(3);
+    assert_eq!(hidden(&mut ui), 2);
+    ui.app().open_note("a.md", Some(3));
+    ui.frames(3);
+    assert_eq!((hidden(&mut ui), ui.app().tabs[0].cursor), (1, at("本文2")));
+    // 見出しの終わりで改行すると、書いた行が見える
+    ui.app().run(Command::Fold(fold::Op::CloseAll), &ctx);
+    ui.frames(3);
+    ui.open("a.md", at("\n本文1"));
+    assert_eq!(hidden(&mut ui), 2);
+    ui.keys(&[Key::Enter]);
+    ui.frames(2);
+    assert_eq!(hidden(&mut ui), 1);
+}

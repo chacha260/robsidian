@@ -9,6 +9,7 @@ mod edit;
 mod editor;
 mod external;
 mod find;
+mod fold;
 mod fonts;
 mod graph;
 mod highlight;

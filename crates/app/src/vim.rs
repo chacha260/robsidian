@@ -72,6 +72,8 @@ pub enum Cmd {
     ClearSearch,
     /// 知らない `:` コマンド
     Unknown(String),
+    /// `za` `zc` `zo` `zM` `zR`: 見出しの折りたたみ
+    Fold(crate::fold::Op),
     /// 知らせること（置換で見つからなかったなど）
     Message(String),
 }
@@ -668,6 +670,7 @@ enum Action {
     Play(char),
     /// `ma`: マークを付ける
     SetMark(char),
+    Fold(crate::fold::Op),
 }
 
 /// キー列（数値プレフィックスを除く）を解釈する。
@@ -677,6 +680,18 @@ fn parse(keys: &[char]) -> Parsed {
         return Incomplete;
     };
     let rest = &keys[1..];
+    if first == 'z' {
+        use crate::fold::Op;
+        return match rest.first() {
+            None => Incomplete,
+            Some('a') => Done(Action::Fold(Op::Toggle)),
+            Some('c') => Done(Action::Fold(Op::Close)),
+            Some('o') => Done(Action::Fold(Op::Open)),
+            Some('M') => Done(Action::Fold(Op::CloseAll)),
+            Some('R') => Done(Action::Fold(Op::OpenAll)),
+            Some(_) => Invalid,
+        };
+    }
     if let Some(op) = op_of(keys) {
         let op_len = if first == 'g' { 2 } else { 1 };
         let rest = &keys[op_len..];
@@ -1939,6 +1954,7 @@ impl Vim {
                 self.replaying = false;
             }
             Action::Undo => fx.cmd = Some(Cmd::Undo(n)),
+            Action::Fold(op) => fx.cmd = Some(Cmd::Fold(op)),
             Action::Find(fwd) => fx.cmd = Some(Cmd::OpenFind(fwd)),
             Action::FindNext(fwd) => fx.cmd = Some(if fwd { Cmd::FindNext } else { Cmd::FindPrev }),
             Action::SearchWord(fwd) => {
@@ -2966,6 +2982,8 @@ mod tests {
         assert_eq!(cmd(":q<cr>"), [Cmd::Close]);
         assert_eq!(cmd(":foo<cr>"), [Cmd::Unknown("foo".into())]);
         assert_eq!(cmd(":x<bs><esc>"), []);
+        assert_eq!(cmd("za"), [Cmd::Fold(crate::fold::Op::Toggle)]);
+        assert_eq!(cmd("zMzR").len(), 2);
         assert_eq!(cmd("u"), [Cmd::Undo(1)]);
         assert_eq!(cmd("3u"), [Cmd::Undo(3)]);
         assert_eq!(cmd("<c-r>"), [Cmd::Redo(1)]);

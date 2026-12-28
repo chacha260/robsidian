@@ -5,6 +5,7 @@ use crate::edit;
 use crate::editor;
 use crate::external::{self, GitEvent, TrustOutcome};
 use crate::find;
+use crate::fold::{self, Folds};
 use crate::fonts;
 use crate::graph::Graph;
 use crate::history_view::{self, HistoryView};
@@ -85,6 +86,8 @@ enum Command {
     DeleteLayout,
     Slides,
     Record,
+    /// 見出しの折りたたみ
+    Fold(fold::Op),
     InsertTable,
     /// カーソルのある表の、行と列の操作
     Table(Op),
@@ -151,6 +154,11 @@ impl Command {
             Command::DeleteLayout => "delete remove workspace layout",
             Command::Slides => "slides presentation present slideshow",
             Command::Record => "audio recorder record voice microphone",
+            Command::Fold(op) => match op {
+                fold::Op::CloseAll => "fold all headings collapse",
+                fold::Op::OpenAll => "unfold all headings expand",
+                _ => "fold unfold heading toggle collapse",
+            },
             Command::InsertTable => "insert table new markdown",
             Command::Table(op) => match op {
                 Op::RowAbove => "table row above insert add",
@@ -310,6 +318,17 @@ const COMMANDS: &[CommandEntry] = &[
         None,
     ),
     (Command::Record, "録音を開始 / 停止", None),
+    (
+        Command::Fold(fold::Op::Toggle),
+        "見出しを折りたたむ / 開く",
+        None,
+    ),
+    (
+        Command::Fold(fold::Op::CloseAll),
+        "見出しをすべて折りたたむ",
+        None,
+    ),
+    (Command::Fold(fold::Op::OpenAll), "見出しをすべて開く", None),
     (Command::InsertTable, "表を挿入", None),
     (Command::Table(Op::RowAbove), "表: 上に行を追加", None),
     (Command::Table(Op::RowBelow), "表: 下に行を追加", None),
@@ -501,6 +520,8 @@ struct Tab {
     footnotes: Option<(u64, Vec<robsidian_core::text::Footnote>)>,
     /// プラグインが本文を書き換えた直後の版（その内容の保存では、保存のイベントを呼ばない）
     plugin_edit: Option<u64>,
+    /// 折りたたんだ見出し
+    folds: Folds,
 }
 
 /// 1つのペインでの、エディタの組版
@@ -542,6 +563,7 @@ impl Tab {
             counts: std::cell::Cell::new(None),
             saves: 0,
             plugin_edit: None,
+            folds: Folds::default(),
             footnotes: None,
         }
     }
@@ -2040,6 +2062,15 @@ impl App {
                     slash: None,
                 });
             }
+            Command::Fold(op) => {
+                if let Some(tab) = self.tabs.get_mut(self.active) {
+                    let at = tab.cursor.min(tab.text.len());
+                    if let Some(to) = tab.folds.apply(&tab.text, at, op) {
+                        tab.place_cursor = Some(to);
+                    }
+                    tab.focus = true;
+                }
+            }
             Command::InsertTable => {
                 if current.is_some() {
                     self.dialog = Some(Dialog::InsertTable {
@@ -3460,6 +3491,7 @@ impl App {
     fn vim_command(&mut self, cmd: vim::Cmd, ctx: &egui::Context) {
         match cmd {
             vim::Cmd::Save => self.save_tab(self.active),
+            vim::Cmd::Fold(op) => self.run(Command::Fold(op), ctx),
             vim::Cmd::Close => self.close_tab(self.active),
             vim::Cmd::SaveClose => {
                 self.save_tab(self.active);
@@ -5342,6 +5374,18 @@ impl App {
                 }
                 let mut undoer = state.undoer();
                 let mut changed = false;
+                // 1行や1語ずつの移動は、畳んだ見出しの中を飛び越す（検索や `G` では、そこを開く）
+                let steps = keys.iter().all(|k| {
+                    matches!(k, vim::Key::Char(c) if "hjklwbeWBE{}".contains(*c) || c.is_ascii_digit())
+                        || matches!(k, vim::Key::CtrlD | vim::Key::CtrlU)
+                });
+                let vertical = keys.iter().any(|k| {
+                    matches!(
+                        k,
+                        vim::Key::Char('j' | 'k' | '{' | '}') | vim::Key::CtrlD | vim::Key::CtrlU
+                    )
+                });
+                let from = cursor;
                 for key in keys {
                     let before = (
                         CCursorRange::one(CCursor::new(editor::char_of_byte(&tab.text, cursor))),
@@ -5384,6 +5428,13 @@ impl App {
                         Some(cmd) => actions.push(Action::Vim(cmd)),
                         None => {}
                     }
+                }
+                if let Some(to) = tab
+                    .folds
+                    .skip(&tab.text, from, cursor, vertical)
+                    .filter(|_| steps)
+                {
+                    cursor = to;
                 }
                 state.set_undoer(undoer);
                 let to_char = |b: usize| CCursor::new(editor::char_of_byte(&tab.text, b));
@@ -5554,6 +5605,15 @@ impl App {
             scroll_to = Some(ccursor);
         }
 
+        // リンクや検索で移った先が畳まれていたら、開く
+        if !tab.folds.hidden().is_empty() {
+            let state = TextEdit::load_state(&ctx, id).unwrap_or_default();
+            if let Some(r) = state.cursor.char_range() {
+                let at = editor::byte_of_char(&tab.text, r.primary.index.0);
+                tab.folds.reveal(&tab.text, at);
+            }
+        }
+
         // Live Preview: カーソル（選択範囲）が触れている要素だけ記法を見せる。
         // 組版はTextEditが入力を処理する前の状態で決めるので、カーソルが動いた直後は1フレーム遅れる
         // （下で再描画を要求して追従させる）。
@@ -5623,7 +5683,8 @@ impl App {
             use std::hash::{Hash, Hasher};
             let mut h = std::collections::hash_map::DefaultHasher::new();
             // テーマの色が変わったら組版をやり直す
-            (marks, current_mark, theme.generation).hash(&mut h);
+            let folds = tab.folds.version;
+            (marks, current_mark, theme.generation, folds).hash(&mut h);
             h.finish()
         };
         let key: LayoutKey = (size, cfg.dark, live, cursor, max_width as u32, marks_key);
@@ -5640,12 +5701,18 @@ impl App {
             layout.key = Some(key);
             layout.blocks.invalidate();
         }
-        let Tab { text, layouts, .. } = tab;
+        let Tab {
+            text,
+            layouts,
+            folds,
+            ..
+        } = tab;
         let blocks = &mut layouts.entry(pane).or_default().blocks;
         let mut layouter = |ui: &egui::Ui, buf: &dyn egui::TextBuffer, wrap_width: f32| {
             let _t = crate::profile::span("editor.layouter");
             if blocks.needs(buf.as_str()) {
                 let _t = crate::profile::span("editor.decorate");
+                folds.sync(buf.as_str());
                 let math_size = |tex: &str, display: bool| {
                     let b = math_view::layout(
                         &ctx,
@@ -5670,6 +5737,7 @@ impl App {
                     callout_open: &callout_open,
                     query: &query_height,
                     hide_frontmatter: live && cfg.features.properties,
+                    hidden: folds.hidden(),
                     marks,
                     current_mark,
                 };
@@ -5796,6 +5864,7 @@ impl App {
         let mut behind = Vec::new();
         let mut toggle = None;
         let mut fold_toggle = None;
+        let mut heading_toggle = None;
         let mut relayout = false;
         // 整形して見せている表は、元の文字と場所が合わない。押したセルを覚えておき、
         // 離したときにそのセルへカーソルを置く
@@ -5819,6 +5888,35 @@ impl App {
                         egui::pos2(right + 10.0, b.bottom() + 3.0),
                     );
                     behind.push(egui::Shape::rect_filled(rect, 0.0, colors.code_bg));
+                }
+                editor::DecoKind::Heading => {
+                    let near = egui::Rect::from_min_max(
+                        egui::pos2(left - 22.0, a.top()),
+                        egui::pos2(right, b.bottom()),
+                    );
+                    let near = ui.rect_contains_pointer(near.intersect(clip));
+                    if !near && tab.folds.hidden().is_empty() {
+                        continue;
+                    }
+                    let line = editor::byte_of_char(&tab.text, deco.chars.start);
+                    let closed = tab.folds.is_closed(line);
+                    if closed {
+                        painter.text(
+                            egui::pos2(b.right() + 6.0, b.center().y),
+                            Align2::LEFT_CENTER,
+                            "…",
+                            egui::FontId::new(size, egui::FontFamily::Proportional),
+                            colors.dim,
+                        );
+                    }
+                    // 開いている見出しの三角は、その行を指しているときだけ見せる
+                    if closed || (near && fold::foldable(&tab.text, line)) {
+                        let c = egui::pos2(left - 12.0, a.center().y);
+                        let hit = id.with(("fold-heading", line));
+                        if fold_arrow(ui, &painter, hit, c, size, !closed, colors.dim) {
+                            heading_toggle = Some(line);
+                        }
+                    }
                 }
                 editor::DecoKind::Bullet => {
                     painter.circle_filled(span.center(), size * 0.17, colors.dim);
@@ -6008,42 +6106,17 @@ impl App {
                     // 折りたためるコールアウトは、右端の三角で開閉する（カーソルは動かさない）
                     if let Some((line, open)) = fold {
                         let c = egui::pos2(right - 6.0, a.center().y);
-                        let r = size * 0.32;
-                        let points = if *open {
-                            vec![
-                                c + egui::vec2(-r, -r * 0.5),
-                                c + egui::vec2(r, -r * 0.5),
-                                c + egui::vec2(0.0, r * 0.6),
-                            ]
-                        } else {
-                            vec![
-                                c + egui::vec2(-r * 0.5, -r),
-                                c + egui::vec2(-r * 0.5, r),
-                                c + egui::vec2(r * 0.6, 0.0),
-                            ]
-                        };
-                        painter.add(egui::Shape::convex_polygon(
-                            points,
+                        let hit = fold_arrow(
+                            ui,
+                            &painter,
+                            id.with(("fold", *line)),
+                            c,
+                            size,
+                            *open,
                             *color,
-                            egui::Stroke::NONE,
-                        ));
-                        let hit_rect =
-                            egui::Rect::from_center_size(c, egui::vec2(size * 1.4, size * 1.4));
-                        if clip.contains_rect(hit_rect) {
-                            let hit = ui.interact(
-                                hit_rect,
-                                id.with(("fold", *line)),
-                                egui::Sense::click(),
-                            );
-                            if hit.hovered() {
-                                ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
-                            }
-                            if hit
-                                .on_hover_text(if *open { "折りたたむ" } else { "開く" })
-                                .clicked()
-                            {
-                                fold_toggle = Some((*line, !*open));
-                            }
+                        );
+                        if hit {
+                            fold_toggle = Some((*line, !*open));
                         }
                     }
                 }
@@ -6260,6 +6333,17 @@ impl App {
             }
         }
         painter.set(background, egui::Shape::Vec(behind));
+        if let Some(line) = heading_toggle {
+            tab.folds.apply(&tab.text, line, fold::Op::Toggle);
+            // 隠れる所にあったカーソルは、見出しの行の終わりへ
+            let cursor = tab.cursor.min(tab.text.len());
+            if tab.folds.skip(&tab.text, cursor, cursor, false).is_some() {
+                let end = tab.text[line..].lines().next().map_or(0, str::len);
+                tab.place_cursor = Some(line + end);
+                tab.cursor = line + end;
+            }
+            ctx.request_repaint();
+        }
         if let Some((line, open)) = fold_toggle {
             callout_folds.insert((tab.path.clone(), line), open);
             relayout = true;
@@ -6426,7 +6510,30 @@ impl App {
         }
         let cursor_char = output.cursor_range.map(|r| r.primary.index.0);
         if let Some(c) = cursor_char {
+            let from = tab.cursor;
             tab.cursor = editor::byte_of_char(&tab.text, c);
+            // 矢印で畳んだ見出しの中に入ったら、飛び越す。書き込みで入ったら、開く
+            // （次の描画の前に、上の「開く」が効く）
+            let pressed = |keys: &[Key]| ctx.input(|i| keys.iter().any(|&k| i.key_pressed(k)));
+            let vertical = pressed(&[Key::ArrowDown, Key::ArrowUp, Key::PageDown, Key::PageUp]);
+            let step = vertical || pressed(&[Key::ArrowLeft, Key::ArrowRight]);
+            if let Some(to) = tab.folds.skip(&tab.text, from, tab.cursor, vertical) {
+                if step {
+                    let mut state = TextEdit::load_state(&ctx, id).unwrap_or_default();
+                    let primary = CCursor::new(editor::char_of_byte(&tab.text, to));
+                    let range = state.cursor.char_range().unwrap_or_default();
+                    let range =
+                        if range.primary == range.secondary || !ctx.input(|i| i.modifiers.shift) {
+                            CCursorRange::one(primary)
+                        } else {
+                            CCursorRange { primary, ..range }
+                        };
+                    state.cursor.set_char_range(Some(range));
+                    state.store(&ctx, id);
+                    tab.cursor = to;
+                }
+                ctx.request_repaint();
+            }
         }
         // 埋め込みの中のリンクのクリックを横取りしてノートを開く
         ctx.output_mut(|out| {
@@ -8112,6 +8219,40 @@ fn take_edit_event<T>(
         blocked |= changes_text(&events[i]);
     }
     None
+}
+
+/// 折りたたみの三角。押されたら true
+fn fold_arrow(
+    ui: &egui::Ui,
+    painter: &egui::Painter,
+    id: egui::Id,
+    c: egui::Pos2,
+    size: f32,
+    open: bool,
+    color: egui::Color32,
+) -> bool {
+    let r = size * 0.32;
+    let v = |x: f32, y: f32| c + egui::vec2(x * r, y * r);
+    let points = if open {
+        vec![v(-1.0, -0.5), v(1.0, -0.5), v(0.0, 0.6)]
+    } else {
+        vec![v(-0.5, -1.0), v(-0.5, 1.0), v(0.6, 0.0)]
+    };
+    painter.add(egui::Shape::convex_polygon(
+        points,
+        color,
+        egui::Stroke::NONE,
+    ));
+    let rect = egui::Rect::from_center_size(c, egui::Vec2::splat(size * 1.4));
+    if !painter.clip_rect().contains_rect(rect) {
+        return false;
+    }
+    let hit = ui.interact(rect, id, egui::Sense::click());
+    if hit.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    hit.on_hover_text(if open { "折りたたむ" } else { "開く" })
+        .clicked()
 }
 
 /// 本文の右クリックのメニュー。何か選んだら Some（アプリの動作が要らないものは中身が None）

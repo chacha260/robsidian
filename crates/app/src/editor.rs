@@ -91,6 +91,8 @@ pub struct Deco {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum DecoKind {
+    /// 見出しの行（左に、折りたたみの三角を出す）
+    Heading,
     /// 箇条書きの「・」
     Bullet,
     /// タスクのチェックボックス（範囲は `[ ]` の3文字。中身は状態の文字: ' ' 未完了、'x' 完了、'/' '-' など）
@@ -151,6 +153,8 @@ pub struct Options<'a> {
     pub query: &'a dyn Fn(&str) -> Option<f32>,
     /// frontmatterを畳む（プロパティ欄を出しているとき）
     pub hide_frontmatter: bool,
+    /// 折りたたんで隠す範囲（バイト位置、行単位。先頭から順で、重ならない）
+    pub hidden: &'a [Range<usize>],
     /// 検索で一致した範囲（バイト位置）と、そのうち選択中のものの番号
     pub marks: &'a [Range<usize>],
     pub current_mark: Option<usize>,
@@ -225,6 +229,16 @@ impl Painter<'_> {
             }
         } else {
             self.fmt(self.c.dim)
+        }
+    }
+
+    /// 行ごと見えなくする（高さ0）
+    fn gone(&self) -> TextFormat {
+        TextFormat {
+            line_height: Some(0.0),
+            font_id: FontId::new(HIDDEN_SIZE, FontFamily::Proportional),
+            color: Color32::TRANSPARENT,
+            ..Default::default()
         }
     }
 
@@ -920,6 +934,7 @@ fn layout_part(text: &str, opt: &Options, frontmatter: bool, line_base: usize) -
         let is_heading = (1..=6).contains(&level)
             && (trimmed.len() == level || trimmed[level..].starts_with(' '));
         if is_heading {
+            let start = p.chars;
             let scale = [1.6, 1.4, 1.22, 1.1, 1.05, 1.0][level - 1];
             let mut format = p.fmt(p.c.heading);
             format.font_id.family = fonts::bold();
@@ -935,6 +950,7 @@ fn layout_part(text: &str, opt: &Options, frontmatter: bool, line_base: usize) -
             }
             p.push(&line[..marker_end], mark);
             p.push(&line[marker_end..], format);
+            p.deco(DecoKind::Heading, start..p.chars);
         } else if is_rule(trimmed) {
             let range = p.push(line, p.ghost(hide));
             if hide {
@@ -1126,10 +1142,50 @@ fn layout_part(text: &str, opt: &Options, frontmatter: bool, line_base: usize) -
         }
         p.push(eol, p.fmt(p.c.text));
     }
+    if !opt.hidden.is_empty() {
+        // 畳んだ見出しの中身は、高さ0で見えなくする
+        let gone = p.gone();
+        // 同じ書式の行は1つの区間にまとまっているので、隠す範囲の境目で切る
+        let mut sections = Vec::with_capacity(p.job.sections.len());
+        for sec in std::mem::take(&mut p.job.sections) {
+            let (mut at, end) = (sec.byte_range.start.0, sec.byte_range.end.0);
+            while at < end {
+                let next = opt.hidden.get(opt.hidden.partition_point(|r| r.end <= at));
+                let hidden = next.is_some_and(|r| r.start <= at);
+                let stop = next.map_or(end, |r| if hidden { r.end } else { r.start });
+                let mut part = sec.clone();
+                part.byte_range = at.into()..stop.min(end).into();
+                if at > sec.byte_range.start.0 {
+                    part.leading_space = 0.0;
+                }
+                if hidden {
+                    part.format = gone.clone();
+                }
+                sections.push(part);
+                at = stop;
+            }
+        }
+        p.job.sections = sections;
+        let chars: Vec<Range<usize>> = opt
+            .hidden
+            .iter()
+            .map(|r| {
+                let start = text[..r.start].chars().count();
+                start..start + text[r.clone()].chars().count()
+            })
+            .collect();
+        p.decos.retain(|d| !is_hidden(&chars, d.chars.start));
+    }
     Layout {
         job: p.job,
         decos: p.decos,
     }
+}
+
+/// 隠す範囲（先頭から順）に `at` が入っているか
+fn is_hidden(hidden: &[Range<usize>], at: usize) -> bool {
+    let i = hidden.partition_point(|r| r.end <= at);
+    hidden.get(i).is_some_and(|r| r.start <= at)
 }
 
 /// 長いノートの組版を速くするため、本文をブロック（ふつうは1行）に分けて組み、前回の組版のうち
@@ -1163,6 +1219,8 @@ struct Block {
     folds: bool,
     /// 毎回組み直す（[`blocks`]）
     volatile: bool,
+    /// 折りたたんで隠す範囲（ブロックの先頭からの相対）
+    hidden: Vec<Range<usize>>,
     /// `job.sections` と `decos` の中の、このブロックの分
     sections: Range<usize>,
     decos: Range<usize>,
@@ -1299,7 +1357,7 @@ fn blocks(
 }
 
 /// 先頭から同じバイト数
-fn common_prefix(a: &[u8], b: &[u8]) -> usize {
+pub fn common_prefix(a: &[u8], b: &[u8]) -> usize {
     let n = a.len().min(b.len());
     let mut i = 0;
     // 64バイトずつ比べてから、1バイトずつ
@@ -1313,7 +1371,7 @@ fn common_prefix(a: &[u8], b: &[u8]) -> usize {
 }
 
 /// 末尾から同じバイト数（`max` まで）
-fn common_suffix(a: &[u8], b: &[u8], max: usize) -> usize {
+pub fn common_suffix(a: &[u8], b: &[u8], max: usize) -> usize {
     let (la, lb) = (a.len(), b.len());
     let mut i = 0;
     while i + 64 <= max && a[la - i - 64..la - i] == b[lb - i - 64..lb - i] {
@@ -1432,6 +1490,7 @@ impl BlockCache {
                 cursor: None,
                 folds: false,
                 volatile,
+                hidden: Vec::new(),
                 sections: 0..0,
                 decos: 0..0,
             });
@@ -1464,12 +1523,23 @@ impl BlockCache {
                 (x <= b.chars.end && b.chars.start <= y)
                     .then(|| (x.saturating_sub(b.chars.start), y - b.chars.start))
             });
+            let first = opt.hidden.partition_point(|r| r.end <= b.bytes.start);
+            let inside = opt.hidden[first..].iter();
+            b.hidden = inside
+                .take_while(|r| r.start < b.bytes.end)
+                .map(|r| {
+                    r.start.saturating_sub(b.bytes.start)..r.end.min(b.bytes.end) - b.bytes.start
+                })
+                .collect();
         }
         // 2. 前回の組版をそのまま使えるか（カーソルの位置が同じで、折りたたみの行番号も変わらない）
         let reusable = |i: usize, b: &Block| {
             old_of(i).is_some_and(|j| {
                 let o = &olds[j];
-                !o.volatile && o.cursor == b.cursor && (!o.folds || o.line_base == b.line_base)
+                !o.volatile
+                    && o.cursor == b.cursor
+                    && o.hidden == b.hidden
+                    && (!o.folds || o.line_base == b.line_base)
             })
         };
         let dirty: Vec<usize> = (0..new.len()).filter(|&i| !reusable(i, &new[i])).collect();
@@ -1502,7 +1572,7 @@ impl BlockCache {
         for (i, n) in new.iter_mut().enumerate().take(r1).skip(r0) {
             let s0 = sec_from + sections.len();
             let d0 = deco_from + decos.len();
-            match old_of(i).filter(|_| !dirty.contains(&i)) {
+            match old_of(i).filter(|_| dirty.binary_search(&i).is_err()) {
                 Some(j) => {
                     let o = &olds[j];
                     let shift = n.bytes.start as isize - o.bytes.start as isize;
@@ -1522,6 +1592,7 @@ impl BlockCache {
                 None => {
                     let sub = Options {
                         cursor: n.cursor,
+                        hidden: &n.hidden,
                         ..*opt
                     };
                     let part = layout_part(
@@ -1787,6 +1858,7 @@ mod tests {
         layout(
             text,
             &Options {
+                hidden: &[],
                 marks: &[],
                 current_mark: None,
                 size: 14.0,
@@ -1814,6 +1886,7 @@ mod tests {
         callout_open: &'a dyn Fn(usize) -> Option<bool>,
     ) -> Options<'a> {
         Options {
+            hidden: &[],
             marks: &[],
             current_mark: None,
             size: 14.0,
@@ -1887,6 +1960,8 @@ mod tests {
         let colors = Colors::new(true);
         let folds = |line: usize| (line == 30 || line == 7).then_some(true);
         let mut cache = BlockCache::default();
+        let mut headings = crate::fold::Folds::default();
+        let mut step = 0;
         let mut text = doc.to_string();
         let total = |t: &str| t.chars().count();
         // 編集とカーソルの移動を繰り返して、毎回全体を組んだものと比べる
@@ -1959,8 +2034,18 @@ mod tests {
                 }
             }
             let cursor = cursor.map(|(a, b)| (a.min(total(&text)), b.min(total(&text))));
+            // 見出しを畳んだり開いたりする
+            step += 1;
+            let at = byte_of_char(&text, (step * 37) % (total(&text) + 1));
+            match step % 5 {
+                0 => drop(headings.apply(&text, at, crate::fold::Op::Toggle)),
+                1 if step % 4 == 0 => drop(headings.apply(&text, at, crate::fold::Op::CloseAll)),
+                2 => drop(headings.reveal(&text, at)),
+                _ => headings.sync(&text),
+            }
             let opt = Options {
                 live,
+                hidden: headings.hidden(),
                 ..options_for_test(&colors, cursor, &folds)
             };
             let full = layout(&text, &opt);
@@ -2047,8 +2132,9 @@ mod tests {
             |r: &Range<usize>| -> String { SAMPLE.chars().skip(r.start).take(r.len()).collect() };
         let kinds: Vec<_> = live.decos.iter().map(|d| d.kind.clone()).collect();
         assert_eq!(
-            kinds[..8],
+            kinds[..9],
             [
+                DecoKind::Heading,
                 DecoKind::Checkbox(' '),
                 DecoKind::Bullet,
                 DecoKind::Quote,
@@ -2059,7 +2145,7 @@ mod tests {
                 DecoKind::Code,
             ]
         );
-        let DecoKind::Table(rows) = &kinds[8] else {
+        let DecoKind::Table(rows) = &kinds[9] else {
             panic!("expected a table")
         };
         assert_eq!(rows.len(), 2);
@@ -2070,7 +2156,7 @@ mod tests {
         assert_eq!(rows[1].cells, ["1", "x | y"]);
         assert_eq!(slice(&rows[1].chars), "| 1 | x \\| y |");
         // チェックボックスの範囲は `[ ]` の3文字
-        let cb = &live.decos[0].chars;
+        let cb = &live.decos[1].chars;
         let chars: String = SAMPLE.chars().skip(cb.start).take(cb.len()).collect();
         assert_eq!(chars, "[ ]");
 
@@ -2103,7 +2189,10 @@ mod tests {
         assert_eq!(hidden(&all), "");
         let source = run(SAMPLE, false, None);
         assert_eq!(hidden(&source), "");
-        assert!(source.decos.iter().all(|d| d.kind == DecoKind::Code));
+        assert!(source
+            .decos
+            .iter()
+            .all(|d| matches!(d.kind, DecoKind::Code | DecoKind::Heading)));
     }
 
     #[test]
@@ -2115,6 +2204,7 @@ mod tests {
         let out = layout(
             text,
             &Options {
+                hidden: &[],
                 marks: &marks,
                 current_mark: Some(1),
                 size: 14.0,
@@ -2165,6 +2255,7 @@ mod tests {
         let out = layout(
             text,
             &Options {
+                hidden: &[],
                 marks: &[],
                 current_mark: None,
                 size: 14.0,
@@ -2204,6 +2295,7 @@ mod tests {
         let out = layout(
             text,
             &Options {
+                hidden: &[],
                 marks: &[],
                 current_mark: None,
                 size: 14.0,
@@ -2366,6 +2458,7 @@ mod tests {
             layout(
                 text,
                 &Options {
+                    hidden: &[],
                     marks: &[],
                     current_mark: None,
                     size: 14.0,
