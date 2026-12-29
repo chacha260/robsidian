@@ -29,6 +29,9 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+        with:
+          # 後ろの確認で失敗しても、次はビルドからやり直さずに済むように
+          cache-on-failure: true
       - name: Install ALSA (Linux)
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y libasound2-dev
@@ -44,6 +47,7 @@ jobs:
         run: packaging/windows/check-installer.ps1 robsidian-ci-Windows-setup.exe
       - name: Check the winget manifests (Windows)
         if: runner.os == 'Windows'
+        timeout-minutes: 10
         shell: pwsh
         run: |
           $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.*)"').Matches[0].Groups[1].Value

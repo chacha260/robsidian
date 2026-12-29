@@ -8,20 +8,29 @@ function Check($ok, $what) {
     if (-not $ok) { throw "NG: $what" }
     Write-Host "ok: $what"
 }
+# 何が起きたかを見られるように、開いている窓・動いているもの・記録を書き出す
+function Show-State {
+    Get-Process | Where-Object MainWindowTitle | Format-Table Id, ProcessName, MainWindowTitle | Out-Host
+    Get-CimInstance Win32_Process | Where-Object Name -Match "robsidian|setup|winget|\.tmp$" |
+        Format-List ProcessId, ParentProcessId, Name, CommandLine | Out-Host
+    $logs = "$env:LOCALAPPDATA\Packages\Microsoft.DesktopAppInstaller_8wekyb3d8bbwe\LocalState\DiagOutputDir"
+    Get-ChildItem $logs -ErrorAction SilentlyContinue | Sort-Object LastWriteTime | Select-Object -Last 2 |
+        ForEach-Object { Write-Host "== $($_.Name)"; Get-Content $_ -Tail 60 | Out-Host }
+}
 # PowerShell は大文字と小文字を区別しないので、関数を Winget にすると自分を呼んでしまう
 function Invoke-Winget {
-    & winget.exe @args | Out-Host
-    $code = $LASTEXITCODE
-    if ($code -ne 0) {
-        # 何が起きたかを、winget の記録から見られるようにする
-        $logs = "$env:LOCALAPPDATA\Packages\Microsoft.DesktopAppInstaller_8wekyb3d8bbwe\LocalState\DiagOutputDir"
-        Get-ChildItem $logs -ErrorAction SilentlyContinue | Sort-Object LastWriteTime |
-            Select-Object -Last 1 | Get-Content -Tail 60 | Out-Host
-    }
-    Check ($code -eq 0) "winget $args（終了コード $code）"
+    $p = Start-Process winget.exe -ArgumentList $args -NoNewWindow -PassThru
+    $p.Handle | Out-Null # これを読んでおかないと、終了コードが取れない
+    $ended = $p.WaitForExit(120000)
+    if (-not $ended -or $p.ExitCode -ne 0) { Show-State }
+    if (-not $ended) { $p.Kill($true) }
+    Check $ended "winget $args が時間内に終わる"
+    Check ($p.ExitCode -eq 0) "winget $args の終了コード（$($p.ExitCode)）"
 }
 
 Check (Get-Command winget.exe -ErrorAction SilentlyContinue) "winget がある"
+# 署名の無いファイルを開く前の確認の窓を、この中でだけ出さない（押す人がいないので止まってしまう）
+$env:SEE_MASK_NOZONECHECKS = "1"
 $root = (Resolve-Path "$PSScriptRoot\..\..").Path
 $dir = "$env:LOCALAPPDATA\Programs\Robsidian"
 $name = Split-Path $Setup -Leaf
@@ -53,7 +62,7 @@ try {
         for ($i = 0; $i -lt 60 -and (Test-Path $dir); $i++) { Start-Sleep -Milliseconds 500 }
         Check (-not (Test-Path $dir)) "外れた"
     } finally {
-        Stop-Process -Id $server.Id
+        Stop-Process -Id $server.Id -ErrorAction SilentlyContinue
     }
 } finally {
     Pop-Location
