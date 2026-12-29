@@ -12,6 +12,7 @@ AppId={{7C1D9E52-3A64-4F0B-9B7E-5D2C8A41F6E3}
 AppName=Robsidian
 AppVersion={#Version}
 AppVerName=Robsidian {#Version}
+UninstallDisplayName=Robsidian
 AppPublisher=chacha260
 AppPublisherURL=https://github.com/chacha260/robsidian
 VersionInfoVersion={#Version}
