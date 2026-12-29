@@ -1,5 +1,6 @@
 //! リンクグラフ表示（力学モデルによる簡易レイアウト）。
 
+use crate::access::Drawn;
 use eframe::egui::{self, Color32, Pos2, Rect, Sense, Stroke, Vec2};
 use robsidian_core::Vault;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -25,6 +26,8 @@ pub struct Graph {
     alpha: f32,
     /// ユーザーが動かすまでは全体が収まるよう自動でズームする
     fit: bool,
+    /// キーで最後に選んだノート
+    cursor: Option<usize>,
 }
 
 impl Graph {
@@ -102,6 +105,29 @@ impl Graph {
         self.zoom = 1.0;
         self.alpha = 1.0;
         self.fit = true;
+        self.cursor = None;
+    }
+
+    /// つながっているノートの名前（読み上げ用）
+    fn neighbors(&self, i: usize) -> String {
+        const MAX: usize = 20;
+        let mut near: Vec<usize> = (self.edges.iter())
+            .filter_map(|&(a, b)| match (a == i, b == i) {
+                (true, false) => Some(b),
+                (false, true) => Some(a),
+                _ => None,
+            })
+            .collect();
+        near.sort_unstable();
+        near.dedup();
+        if near.is_empty() {
+            return String::new();
+        }
+        let names: Vec<&str> = (near.iter().take(MAX))
+            .map(|&n| self.nodes[n].name.as_str())
+            .collect();
+        let more = if near.len() > MAX { "など" } else { "" };
+        format!("つながり: {}{more}", names.join("、"))
     }
 
     fn step(&mut self) {
@@ -156,7 +182,8 @@ impl Graph {
             ui.ctx().request_repaint();
         }
 
-        let (rect, response) = ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
+        let (rect, response) =
+            ui.allocate_exact_size(ui.available_size(), Sense::CLICK | Sense::DRAG);
         if response.dragged() {
             self.pan += response.drag_delta();
             self.fit = false;
@@ -185,12 +212,51 @@ impl Graph {
             self.pan = Vec2::ZERO;
         }
 
+        let at_current = || {
+            self.nodes
+                .iter()
+                .position(|n| current == Some(n.path.as_str()))
+        };
+        let name = match self.nodes.len() {
+            0 => "グラフ。表示できるノートがありません".to_string(),
+            n => format!("グラフ。ノート {n} 件。矢印キーで選び、Enter で開きます"),
+        };
+        let picked = Drawn {
+            area: &response,
+            name: &name,
+            count: self.nodes.len(),
+            start: self.cursor.or_else(at_current).unwrap_or(0),
+            take_focus: false,
+        }
+        .show(
+            ui,
+            |i| &self.nodes[i].path,
+            |i| {
+                let at = rect.center() + self.pan + self.nodes[i].pos * self.zoom;
+                Rect::from_center_size(at, Vec2::splat(20.0))
+            },
+            |i| {
+                let n = &self.nodes[i];
+                format!("{}、リンク {} 件", n.name, n.degree)
+            },
+            |i| self.neighbors(i),
+        );
+        if let Some(i) = picked.moved {
+            self.cursor = Some(i);
+            // 見えていないノートへ移ったら、真ん中に出す
+            let at = self.pan + self.nodes[i].pos * self.zoom;
+            if !rect.shrink(20.0).contains(rect.center() + at) {
+                self.pan -= at;
+                self.fit = false;
+            }
+        }
+
         let origin = rect.center() + self.pan;
         let zoom = self.zoom;
         let to_screen = |p: Vec2| -> Pos2 { origin + p * zoom };
         let node_radius = |n: &Node| (3.0 + (n.degree as f32).sqrt() * 1.5) * zoom.clamp(0.5, 1.5);
 
-        let hovered = response.hover_pos().and_then(|mouse| {
+        let pointed = response.hover_pos().and_then(|mouse| {
             self.nodes
                 .iter()
                 .enumerate()
@@ -199,6 +265,7 @@ impl Graph {
                 .min_by(|a, b| a.1.total_cmp(&b.1))
                 .map(|(i, _, _)| i)
         });
+        let hovered = pointed.or(picked.focused);
 
         let visuals = ui.visuals();
         let accent = visuals.selection.bg_fill;
@@ -235,6 +302,9 @@ impl Graph {
                 node_color
             };
             painter.circle_filled(p, node_radius(n), color);
+            if picked.focused == Some(i) {
+                painter.circle_stroke(p, node_radius(n) + 4.0, Stroke::new(2.0, accent));
+            }
             if show_labels || is_hovered || is_current {
                 painter.text(
                     p + Vec2::new(0.0, node_radius(n) + 2.0),
@@ -259,12 +329,13 @@ impl Graph {
             );
         }
 
-        if hovered.is_some() {
+        if pointed.is_some() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
         (response.clicked())
-            .then_some(hovered)
+            .then_some(pointed)
             .flatten()
+            .or(picked.pressed)
             .map(|i| self.nodes[i].path.clone())
     }
 }
