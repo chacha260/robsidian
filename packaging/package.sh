@@ -36,6 +36,11 @@ Linux)
   tar czf "$dir.tar.gz" "$dir"
   ;;
 *)
+  # 入っていないパソコンのある DLL が要らないこと（.cargo/config.toml）
+  if grep -qai 'vcruntime[0-9]*\.dll' $bin/robsidian.exe $bin/rob.exe; then
+    echo "Visual C++ の再頒布可能パッケージが要る実行ファイルになっています" >&2
+    exit 1
+  fi
   cp $bin/robsidian.exe $bin/rob.exe "$dir/"
   7z a "$dir.zip" "$dir" >/dev/null
   # インストーラー（Inno Setup）

@@ -1360,7 +1360,9 @@ PDF を自前で作る案は、日本語のフォントの埋め込みと改ペ�
 
 **Windows のインストーラー**（`packaging/windows/robsidian.iss`）: Inno Setup で作り、自分のユーザーだけに入れる。外すときは、アプリが登録したリンク（`robsidian.exe --remove-links`）と PATH も元に戻す。CI の Windows で、入れる・上書きする・外すところまで本当に動かして確かめる（`check-installer.ps1`）。
 
-**残っていること**: winget への登録。署名（Windows の SmartScreen・macOS の公証）は費用がかかるので、使う人が増えてから考える。
+**winget の準備**（`packaging/winget`）: `manifests.sh <版> <フォルダ>` で、登録に使うファイルを作る。CI の Windows で、本物の winget の検査と、入れる・外すところまで確かめる。あわせて、Windows 版に C の実行時ライブラリを含めた（`.cargo/config.toml`）。0.2.25 までは、Visual C++ の再頒布可能パッケージの無いパソコンで起動できなかった。
+
+**残っていること**: winget への申請（`microsoft/winget-pkgs` へのプルリクエスト）。署名（Windows の SmartScreen・macOS の公証）は費用がかかるので、使う人が増えてから考える。
 
 ### F15. ほかのアプリとの行き来 — おおむね実装済み
 

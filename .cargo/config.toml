@@ -1,0 +1,4 @@
+# Windows 版に C の実行時ライブラリを含める。含めないと、Visual C++ の再頒布可能パッケージ
+# （VCRUNTIME140.dll）の入っていないパソコンで起動できない
+[target.'cfg(all(windows, target_env = "msvc"))']
+rustflags = ["-C", "target-feature=+crt-static"]
